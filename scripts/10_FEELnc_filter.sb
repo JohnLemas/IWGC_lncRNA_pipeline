@@ -70,17 +70,21 @@ NR == FNR {
 }
 FNR == 1 { next }
 {
+    # The tracking summary can hold several rows for one candidate (several gffcompare clusters matching it),
+    # so evidence is pooled per transcript_id: stranded if ANY row has a stranded sample.
     id = trim($1)
+    if (id in cls) dups++; else { cls[id] = "unstranded"; order[++m] = id }
     n = split($3, smp, ",")
-    cls = "unstranded"
     for (i = 1; i <= n; i++) {
         s = trim(smp[i])
         if (!(s in strand)) missing++
-        else if (strand[s] == "r-stranded" || strand[s] == "f-stranded") cls = "stranded"
+        else if (strand[s] == "r-stranded" || strand[s] == "f-stranded") cls[id] = "stranded"
     }
-    print id, cls
 }
 END {
+    for (i = 1; i <= m; i++) print order[i], cls[order[i]]
+    if (dups > 0) printf "NOTE: %d tracking-summary rows were duplicates of an earlier transcript_id and were pooled\n", dups > "/dev/stderr"
+
     for (v in vals) printf "metadata strandedness value \"%s\": %d samples\n", v, vals[v] > "/dev/stderr"
     for (v in bad) { printf "ERROR: unrecognised strandedness \"%s\" in metadata col 5 (use R-stranded, F-stranded, unstranded)\n", v > "/dev/stderr"; fail = 1 }
     if (fail) exit 1
@@ -127,7 +131,7 @@ run_filter() {
     fi
     echo "Running FEELnc_filter on ${label} candidates (--monoex=${monoex})..."
     singularity exec -B "$BIND_DIR" "$IMAGE" \
-        env PERL5LIB="${FEELNC_DIR}/lib" \
+        env LC_ALL=C PERL5LIB="${FEELNC_DIR}/lib" \
         perl ${FEELNC_DIR}/scripts/FEELnc_filter.pl \
         -i "$in" \
         -a "$REF_ANN" \
