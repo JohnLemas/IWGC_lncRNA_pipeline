@@ -53,7 +53,6 @@ BARRNAP_GENOME="${GENOME}"
 # Custom containers
 SMR_SIF="${IMG_DIR}/sortmerna.sif"            # also runs barrnap (02) and sortmerna (02, 03)
 RBIO_SIF="${IMG_DIR}/rbio_tools.sif"          # R helpers: tpm, track, intersect, intersect_te, finalize, lnc_predict
-FEELNC_SIF="${IMG_DIR}/FEELnc2.sif"
 CPAT_SIF="${IMG_DIR}/cpat_plant.sif"
 LNCBOOST_SIF="${IMG_DIR}/plant_lnc_boost.sif"
 
@@ -69,7 +68,7 @@ SAMTOOLS_SIF="${IMG_DIR}/samtools_1.18.sif"
 SEQKIT_SIF="${IMG_DIR}/seqkit_2.3.0.sif"
 STRINGTIE_SIF="${IMG_DIR}/stringtie_2.2.1.sif"
 DIAMOND_SIF="${IMG_DIR}/diamond_2.1.8.sif"
-
+FEELNC_SIF="${IMG_DIR}/feelnc_0.2.sif"
 
 # ---- 5. Step outputs, in pipeline order -------------------------------------
 # 00 STAR genomeGenerate  -> index (read by 05)

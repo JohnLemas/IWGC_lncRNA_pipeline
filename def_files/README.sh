@@ -40,3 +40,6 @@ singularity pull gffread_0.12.7.sif docker://quay.io/biocontainers/gffread:0.12.
 
 # 11. DIAMOND
 singularity pull diamond_2.1.8.sif docker://quay.io/biocontainers/diamond:2.1.8--h43eeafb_0
+
+# 12. FEELnc 2.0
+singularity pull feelnc_0.2.sif docker://quay.io/biocontainers/feelnc:0.2--pl526_0
