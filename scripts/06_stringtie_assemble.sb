@@ -9,9 +9,21 @@
 source "${CONFIG:-${SLURM_SUBMIT_DIR:-.}/config.sh}"   # all paths come from config.sh
 IMG="$STRINGTIE_SIF"
 
-# Extract row for current task and parse column 1 (raw ID) and column 2 (new name)
+# Extract row for current task and parse column 2 (sample name) and column 5 (strandedness)
 ROW=$(sed -n "${SLURM_ARRAY_TASK_ID}p" "$METADATA" | tr -d '\r')
 ID=$(echo "$ROW" | awk -F'\t' '{print $2}')
+
+# Library strandedness (metadata column 5) -> StringTie strand flag
+#   R-stranded  = fr-firststrand  (RSeQC +-,-+ / dUTP)  -> --rf
+#   F-stranded  = fr-secondstrand (RSeQC ++,--)         -> --fr
+#   unstranded                                          -> no flag
+STRAND=$(echo "$ROW" | awk -F'\t' '{print $5}' | tr -d '[:space:]' | tr 'A-Z' 'a-z')
+case "$STRAND" in
+    r-stranded) STRAND_FLAG="--rf" ;;
+    f-stranded) STRAND_FLAG="--fr" ;;
+    unstranded) STRAND_FLAG="" ;;
+    *) echo "ERROR: unrecognised strandedness '${STRAND}' for $ID (metadata col 5 must be R-stranded, F-stranded or unstranded)" >&2; exit 1 ;;
+esac
 
 # Input BAM directory
 BAM_DIR="$STAR_DIR"
@@ -22,6 +34,7 @@ mkdir -p $OUT_DIR
 
 # 2. Run StringTie
 # -G: Reference guided (finds known + novel)
+# --rf/--fr: library strandedness (see above; omitted for unstranded libraries)
 # -p: Threads
 # -m: Minimum transcript length (200bp is the standard cutoff for lncRNAs)
 # -j: Minimum junction coverage (higher = fewer false positives)
@@ -29,11 +42,13 @@ mkdir -p $OUT_DIR
 cmd="stringtie \
     ${BAM_DIR}/${ID}_Aligned.sortedByCoord.out.bam \
     -G $REF_GTF \
+    ${STRAND_FLAG} \
     -p $SLURM_CPUS_PER_TASK \
     -m 200 \
     -j 2 \
     -o ${OUT_DIR}/${ID}_assembled.gtf.partial"
 
+echo "Sample $ID: strandedness=${STRAND}, StringTie strand flag='${STRAND_FLAG}'"
 echo -e "..running command:\n${cmd}\n\n"
 
 singularity exec -B "$BIND_DIR" "$IMG" $cmd

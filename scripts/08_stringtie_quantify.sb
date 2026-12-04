@@ -18,9 +18,19 @@
 source "${CONFIG:-${SLURM_SUBMIT_DIR:-.}/config.sh}"   # all paths come from config.sh
 IMG="$STRINGTIE_SIF"
 
-# Extract row for current task and parse column 1 (raw ID) and column 2 (new name)
+# Extract row for current task and parse column 2 (sample name) and column 5 (strandedness)
 ROW=$(sed -n "${SLURM_ARRAY_TASK_ID}p" "$METADATA" | tr -d '\r')
 ID=$(echo "$ROW" | awk -F'\t' '{print $2}')
+
+# Library strandedness (metadata column 5) -> StringTie strand flag (same mapping as 06)
+#   R-stranded -> --rf,  F-stranded -> --fr,  unstranded -> no flag
+STRAND=$(echo "$ROW" | awk -F'\t' '{print $5}' | tr -d '[:space:]' | tr 'A-Z' 'a-z')
+case "$STRAND" in
+    r-stranded) STRAND_FLAG="--rf" ;;
+    f-stranded) STRAND_FLAG="--fr" ;;
+    unstranded) STRAND_FLAG="" ;;
+    *) echo "ERROR: unrecognised strandedness '${STRAND}' for $ID (metadata col 5 must be R-stranded, F-stranded or unstranded)" >&2; exit 1 ;;
+esac
 
 BAM_DIR="$STAR_DIR"
 OUT_DIR="${QUANT_DIR}/${ID}"
@@ -31,13 +41,16 @@ mkdir -p "$OUT_DIR"
 # -e: only estimate abundance for transcripts in -G (no novel assembly here)
 # -B: write Ballgown-format tables (t_data.ctab has per-transcript TPM/FPKM/coverage)
 # -G: the FULL merged GTF from stringtie_merge.sb (keeps read allocation honest)
+# --rf/--fr: library strandedness (omitted for unstranded libraries)
 cmd="stringtie \
     ${BAM_DIR}/${ID}_Aligned.sortedByCoord.out.bam \
     -e -B \
     -G $MERGED_GTF \
+    ${STRAND_FLAG} \
     -p $SLURM_CPUS_PER_TASK \
     -o ${OUT_DIR}/${ID}_quant.gtf"
 
+echo "Sample $ID: strandedness=${STRAND}, StringTie strand flag='${STRAND_FLAG}'"
 echo -e "..running command:\n${cmd}\n\n"
 
 singularity exec -B "$BIND_DIR" "$IMG" $cmd

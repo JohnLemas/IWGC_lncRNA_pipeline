@@ -14,11 +14,22 @@
 # are not done, then prints a status table. Typical order: run 1 -> 06;  run 2 -> 07;  run 3 -> 08 and 15;
 # run 4 -> 09. If a sample can't be assembled, remove it from the metadata file or fix it first:
 # merge waits for all of them.
+#
+# Metadata column 5 (strandedness) must be R-stranded, F-stranded or unstranded: 06 and 08 turn it into
+# StringTie --rf / --fr / (no flag), and 10_FEELnc_filter.sb uses it to split candidates.
 
 set -eo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/submit_lib.sh"
 parse_flags "$@"
 load_samples
+
+# Fail here rather than in every array task if the strandedness column is wrong.
+bad_strand=$(cut -f5 "$METADATA" | tr -d '\r ' | tr 'A-Z' 'a-z' | grep -vxE 'r-stranded|f-stranded|unstranded' | sort -u || true)
+if [[ -n "$bad_strand" ]]; then
+    echo "ERROR: unrecognised strandedness value(s) in $METADATA column 5: $(echo $bad_strand)" >&2
+    echo "       use R-stranded, F-stranded or unstranded" >&2
+    exit 1
+fi
 
 need_file "$REF_ANN"  "mRNA GTF (config: REF_ANN)"
 check_gtf_ids "$REF_ANN"

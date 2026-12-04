@@ -5,6 +5,24 @@
 #SBATCH --time=04:00:00
 # NOTE: --output is NOT set here: submit_3_model_predictions.sh passes it (log dir from LOG_DIR in config.sh).
 
+# ========>------- FEELnc filter, run separately for stranded / unstranded candidates -------<======== #
+# FEELnc --monoex: -1 keep monoexonic antisense (stranded protocols), 1 keep all monoexonic, 0 remove all.
+# Antisense calls need a trustworthy strand, so candidates are split first:
+#
+#   stranded   = at least ONE supporting sample is R-stranded or F-stranded (metadata col 5)
+#   unstranded = ALL supporting samples are unstranded (no stranded evidence for the transcript)
+#
+# Support comes from the tissue-tracking summary (step 15), which must be finished before this runs.
+#   stranded   -> --monoex=-1  (FEELNC_MONOEX_STRANDED)
+#   unstranded -> --monoex=1   (FEELNC_MONOEX_UNSTRANDED): ALL monoexonic transcripts are kept so they can
+#                                be benchmarked, and flagged in the annotation TSV below.
+# The two filtered GTFs are concatenated into $FEELNC_GTF, so the intersection step still reads one file.
+#
+# Also writes $STRAND_CLASS_TSV (default: $FEELNC_OUT_DIR/candidate_strand_class.tsv), one row per candidate:
+#   transcript_id, strand_class, gtf_strand, n_exons, monoexonic, monoexonic_status
+# monoexonic_status = not_monoexonic | supported_stranded | unsupported_nonstranded_library
+# Join it onto the final annotation on transcript_id to filter or evaluate the unsupported monoexonics.
+
 set -euo pipefail
 
 # 1. Paths
@@ -17,17 +35,115 @@ OUTPUT_DIR="$FEELNC_OUT_DIR"
 OUTPUT_GTF="$FEELNC_GTF"
 FEELNC_DIR="$FEELNC_HOME"
 
-mkdir -p $OUTPUT_DIR
+MONOEX_STRANDED="${FEELNC_MONOEX_STRANDED:--1}"
+MONOEX_UNSTRANDED="${FEELNC_MONOEX_UNSTRANDED:-1}"
 
-# 2. Run the script with the image
-singularity exec -B "$BIND_DIR" $IMAGE \
-    env PERL5LIB="${FEELNC_DIR}/lib" \
-    perl ${FEELNC_DIR}/scripts/FEELnc_filter.pl \
-    -i $INPUT_GTF \
-    -a $REF_ANN \
-    --monoex=-1 -s 200 -p 20 > "${OUTPUT_GTF}.partial"
+SPLIT_DIR="${OUTPUT_DIR}/strand_split"
+STRAND_CLASS_TSV="${STRAND_CLASS_TSV:-${OUTPUT_DIR}/candidate_strand_class.tsv}"
+SUPPORT_TSV="${SPLIT_DIR}/candidate_support_class.tsv"
+IN_STR="${SPLIT_DIR}/candidates.stranded.gtf"
+IN_UNSTR="${SPLIT_DIR}/candidates.unstranded.gtf"
+OUT_STR="${SPLIT_DIR}/feelnc.stranded.gtf"
+OUT_UNSTR="${SPLIT_DIR}/feelnc.unstranded.gtf"
 
-[ -s "${OUTPUT_GTF}.partial" ] || { echo "ERROR: FEELnc_filter produced an empty file" >&2; rm -f "${OUTPUT_GTF}.partial"; exit 1; }
+# A non-empty $OUTPUT_GTF means "done" to the submit scripts, so only ever create it at the very end.
+trap 'rm -f "${OUT_STR}.partial" "${OUT_UNSTR}.partial" "${OUTPUT_GTF}.partial"' EXIT
+
+for f in "$METADATA" "$TRACKING_SUMMARY" "$INPUT_GTF"; do
+    [ -s "$f" ] || { echo "ERROR: required input missing or empty: $f (is the tissue-tracking step done?)" >&2; exit 1; }
+done
+
+mkdir -p "$SPLIT_DIR" "$(dirname "$STRAND_CLASS_TSV")"
+
+# 2. Classify every candidate transcript: stranded if ANY supporting sample is stranded, else unstranded
+# metadata: col2 = sample name, col5 = strandedness (R-stranded | F-stranded | unstranded)
+# tracking summary (header row): col1 = Predicted_Gene_ID, col3 = Sample_IDs (comma-separated sample names)
+awk -F'\t' -v OFS='\t' '
+function trim(x) { gsub(/\r/, "", x); gsub(/^[ \t]+|[ \t]+$/, "", x); return x }
+NR == FNR {
+    s = trim($2)
+    if (s != "") {
+        v = tolower(trim($5)); strand[s] = v; vals[v]++
+        if (v != "r-stranded" && v != "f-stranded" && v != "unstranded") bad[v]++
+    }
+    next
+}
+FNR == 1 { next }
+{
+    id = trim($1)
+    n = split($3, smp, ",")
+    cls = "unstranded"
+    for (i = 1; i <= n; i++) {
+        s = trim(smp[i])
+        if (!(s in strand)) missing++
+        else if (strand[s] == "r-stranded" || strand[s] == "f-stranded") cls = "stranded"
+    }
+    print id, cls
+}
+END {
+    for (v in vals) printf "metadata strandedness value \"%s\": %d samples\n", v, vals[v] > "/dev/stderr"
+    for (v in bad) { printf "ERROR: unrecognised strandedness \"%s\" in metadata col 5 (use R-stranded, F-stranded, unstranded)\n", v > "/dev/stderr"; fail = 1 }
+    if (fail) exit 1
+    if (missing > 0) printf "WARNING: %d sample references in the tracking summary were not found in the metadata (ignored as evidence)\n", missing > "/dev/stderr"
+}' "$METADATA" "$TRACKING_SUMMARY" > "$SUPPORT_TSV"
+
+# 3. Split the candidate GTF by that classification and write the per-candidate annotation table
+: > "$IN_STR"; : > "$IN_UNSTR"
+awk -F'\t' -v OFS='\t' -v S="$IN_STR" -v U="$IN_UNSTR" -v A="$STRAND_CLASS_TSV" '
+NR == FNR { cls[$1] = $2; ids[++n] = $1; next }
+/^#/ { next }
+{
+    if (!match($9, /transcript_id "[^"]+"/)) next
+    id = substr($9, RSTART + 15, RLENGTH - 16)
+    if (!(id in cls)) { cls[id] = "unstranded"; ids[++n] = id; unk++ }
+    if ($3 == "exon") exons[id]++
+    else if ($3 == "transcript") gstrand[id] = $7
+    if (cls[id] == "stranded") { print > S; ns++ } else { print > U; nu++ }
+}
+END {
+    print "transcript_id", "strand_class", "gtf_strand", "n_exons", "monoexonic", "monoexonic_status" > A
+    for (i = 1; i <= n; i++) {
+        id = ids[i]
+        mono = (exons[id] == 1)
+        if (!mono) st = "not_monoexonic"
+        else if (cls[id] == "stranded") { st = "supported_stranded"; nsup++ }
+        else { st = "unsupported_nonstranded_library"; nunsup++ }
+        if (gstrand[id] == ".") ndot++
+        print id, cls[id], ((id in gstrand) ? gstrand[id] : "NA"), exons[id] + 0, (mono ? "TRUE" : "FALSE"), st > A
+    }
+    printf "candidate GTF lines -> stranded: %d, unstranded: %d\n", ns, nu > "/dev/stderr"
+    printf "monoexonic candidates: supported_stranded=%d, unsupported_nonstranded_library=%d\n", nsup, nunsup > "/dev/stderr"
+    if (unk > 0) printf "WARNING: %d GTF lines had transcripts absent from the tracking summary (treated as unstranded)\n", unk > "/dev/stderr"
+    if (ndot > 0) printf "WARNING: %d candidate transcripts have strand \".\"; confirm FEELnc_filter handles these as you expect\n", ndot > "/dev/stderr"
+}' "$SUPPORT_TSV" "$INPUT_GTF"
+
+# 4. Run FEELnc_filter on each non-empty subset
+run_filter() {
+    local in="$1" out="$2" monoex="$3" label="$4"
+    if [ ! -s "$in" ]; then
+        echo "No ${label} candidates; skipping FEELnc_filter for that subset."
+        : > "$out"
+        return 0
+    fi
+    echo "Running FEELnc_filter on ${label} candidates (--monoex=${monoex})..."
+    singularity exec -B "$BIND_DIR" "$IMAGE" \
+        env PERL5LIB="${FEELNC_DIR}/lib" \
+        perl ${FEELNC_DIR}/scripts/FEELnc_filter.pl \
+        -i "$in" \
+        -a "$REF_ANN" \
+        --monoex="$monoex" -s 200 -p 20 > "${out}.partial"
+    mv "${out}.partial" "$out"
+}
+
+run_filter "$IN_STR"   "$OUT_STR"   "$MONOEX_STRANDED"   stranded
+run_filter "$IN_UNSTR" "$OUT_UNSTR" "$MONOEX_UNSTRANDED" unstranded
+
+# 5. Combine into the single file the intersection step reads
+cat "$OUT_STR" "$OUT_UNSTR" > "${OUTPUT_GTF}.partial"
+[ -s "${OUTPUT_GTF}.partial" ] || { echo "ERROR: FEELnc_filter produced an empty combined file" >&2; exit 1; }
 mv "${OUTPUT_GTF}.partial" "$OUTPUT_GTF"
 
-echo "FEELnc filtering complete."
+echo "FEELnc filtering complete: $OUTPUT_GTF"
+echo "Per-candidate strand/monoexonic annotation: $STRAND_CLASS_TSV"
+echo "  stranded:   $(grep -c 'transcript_id' "$OUT_STR" || true) GTF lines"
+echo "  unstranded: $(grep -c 'transcript_id' "$OUT_UNSTR" || true) GTF lines"
