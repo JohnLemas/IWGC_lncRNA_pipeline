@@ -13,6 +13,9 @@
 #   longest isoform / locus  : <SPEC>_lncRNA_collapsed.{fasta,gtf}     + _annotation.tsv
 #   transcript -> locus map  : <SPEC>_isoform_table.tsv
 #
+# Also writes expression tables (TPM per sample / per tissue) for the same two sets:
+#   <SPEC>_lncRNA_all_isoforms_expression.tsv, <SPEC>_lncRNA_collapsed_expression.tsv
+#
 # Requires CANDIDATES_GTF / CANDIDATES_FASTA to contain ALL isoforms (07 must not collapse),
 # so the filters see every isoform and the collapse happens here, on the passing set only.
 # =============================================================================
@@ -27,9 +30,16 @@ set -eo pipefail
 
 source "${CONFIG:-${SLURM_SUBMIT_DIR:-.}/config.sh}"   # all paths come from config.sh
 SEQKIT_IMG="$SEQKIT_SIF"
+IWGC_IMG="$IWGC_LNC_SIF"
+
+# Inputs/outputs added for the strand-aware annotation + expression tables (override in config.sh if wanted)
+TPM_MATRIX="${TPM_MATRIX:-${TPM_PREFIX}.matrix.tsv}"                  # per-sample TPM from 09_build_tpm_matrix.sb
+MIN_STRANDED_SAMPLES="${MIN_STRANDED_SAMPLES:-1}"                      # stranded libraries needed for a monoexonic to be "supported_stranded"
+FINAL_ALL_EXPRESSION="${FINAL_ALL_EXPRESSION:-${FINAL_DIR}/${SPEC}_lncRNA_all_isoforms_expression.tsv}"
+FINAL_COL_EXPRESSION="${FINAL_COL_EXPRESSION:-${FINAL_DIR}/${SPEC}_lncRNA_collapsed_expression.tsv}"
 
 # A non-empty output means "done" to the submit scripts, so remove the deliverables if any part fails.
-trap '[ $? -eq 0 ] || rm -f "$FINAL_ALL_FASTA" "$FINAL_ALL_GTF" "$FINAL_ALL_ANNOTATION" "$FINAL_COL_FASTA" "$FINAL_COL_GTF" "$FINAL_COL_ANNOTATION" "$FINAL_ISOFORM_TABLE"' EXIT
+trap '[ $? -eq 0 ] || rm -f "$FINAL_ALL_FASTA" "$FINAL_ALL_GTF" "$FINAL_ALL_ANNOTATION" "$FINAL_COL_FASTA" "$FINAL_COL_GTF" "$FINAL_COL_ANNOTATION" "$FINAL_ISOFORM_TABLE" "$FINAL_ALL_EXPRESSION" "$FINAL_COL_EXPRESSION"' EXIT
 
 mkdir -p "$FINAL_DIR" "$FINAL_WORK"
 
@@ -124,35 +134,44 @@ echo -e ">>>Classification complete.\n"
 # =======>------- 4. Intersect lncRNA/TE -------<======== #
 
 echo -e ">>> Running lncRNA/TE intersection...\n"
-singularity run "$RBIO_SIF" intersect_te -g "$TE_GFF3" -t "$LNC_GTF" -o "$FINAL_WORK"
+singularity run "$IWGC_IMG" intersect_te -g "$TE_GFF3" -t "$LNC_GTF" -o "$FINAL_WORK"
 
 # =======>------- 5. Annotation tables -------<======== #
 # build_final_annotation.R reads everything from -d, so it runs once on all isoforms. Then:
 #   - Locus / N_passing_isoforms / Representative are appended from the isoform table
 #   - the collapsed table is the Representative==1 rows of the all-isoform table
+#   - the expression table (TPM per sample + per tissue) is cut down to the collapsed IDs the same way
+# build_final_annotation.R sorts by chromosome and start itself, so no shell sort is needed here.
 
 echo -e ">>> Building annotation tables...\n"
 
 TEMP_TSV="${FINAL_WORK}/${SPEC}_tmp.tsv"
-singularity run "$RBIO_SIF" finalize -d "$FINAL_WORK" -o "$TEMP_TSV" -p "$SPEC" -t "$TRACKING_SUMMARY" --tpm "$TPM_SUMMARY"
+TEMP_EXPR="${FINAL_WORK}/${SPEC}_tmp_expression.tsv"
+singularity run "$IWGC_IMG" finalize -d "$FINAL_WORK" -o "$TEMP_TSV" --expr_out "$TEMP_EXPR" -p "$SPEC" \
+    -t "$TRACKING_SUMMARY" -m "$METADATA" --tpm_matrix "$TPM_MATRIX" --tpm_summary "$TPM_SUMMARY" \
+    --min_stranded_samples "$MIN_STRANDED_SAMPLES"
 
-# sort by chromosome and start, then append the isoform columns (joined on the ID column)
-{
-    head -n 1 "$TEMP_TSV"
-    tail -n +2 "$TEMP_TSV" | sort -t $'\t' -k1,1V -k2,2n
-} | awk -F'\t' -v OFS='\t' '
+# append the isoform columns (joined on the ID column)
+awk -F'\t' -v OFS='\t' '
     NR==FNR { if (FNR > 1) { loc[$1]=$2; npi[$1]=$4; rep[$1]=$5 } next }
     FNR==1  { for (i=1; i<=NF; i++) if ($i == "ID") idc = i
               if (!idc) { print "ERROR: no ID column in annotation table" > "/dev/stderr"; exit 1 }
               print $0, "Locus", "N_passing_isoforms", "Representative"; next }
-            { print $0, loc[$idc], npi[$idc], rep[$idc] }' "$FINAL_ISOFORM_TABLE" - > "$FINAL_ALL_ANNOTATION"
+            { print $0, loc[$idc], npi[$idc], rep[$idc] }' "$FINAL_ISOFORM_TABLE" "$TEMP_TSV" > "$FINAL_ALL_ANNOTATION"
 
 awk -F'\t' 'NR==1 || $NF==1' "$FINAL_ALL_ANNOTATION" > "$FINAL_COL_ANNOTATION"
 
+# expression: same row order as the annotation; collapsed = representative isoforms only
+cp "$TEMP_EXPR" "$FINAL_ALL_EXPRESSION"
+awk -F'\t' 'NR==FNR { keep[$1]=1; next } FNR==1 || ($1 in keep)' "${FINAL_WORK}/${SPEC}_collapsed_ids.txt" "$FINAL_ALL_EXPRESSION" > "$FINAL_COL_EXPRESSION"
+
 N_ROWS_ALL=$(( $(wc -l < "$FINAL_ALL_ANNOTATION") - 1 ))
 N_ROWS_COL=$(( $(wc -l < "$FINAL_COL_ANNOTATION") - 1 ))
+N_EXPR_ALL=$(( $(wc -l < "$FINAL_ALL_EXPRESSION") - 1 ))
+N_EXPR_COL=$(( $(wc -l < "$FINAL_COL_EXPRESSION") - 1 ))
 echo "Annotation rows: all isoforms ${N_ROWS_ALL} (expected ${N_IDS}), collapsed ${N_ROWS_COL} (expected ${N_LOCI})"
-[ "$N_ROWS_ALL" -eq "$N_IDS" ] && [ "$N_ROWS_COL" -eq "$N_LOCI" ] \
+echo "Expression rows: all isoforms ${N_EXPR_ALL}, collapsed ${N_EXPR_COL}"
+[ "$N_ROWS_ALL" -eq "$N_IDS" ] && [ "$N_ROWS_COL" -eq "$N_LOCI" ] && [ "$N_EXPR_ALL" -eq "$N_IDS" ] && [ "$N_EXPR_COL" -eq "$N_LOCI" ] \
     || echo "WARNING: row counts differ from the ID counts - check for duplicate rows in the classifier or TPM joins" >&2
 
 echo -e "\n>>>Finalize complete. Outputs in ${FINAL_DIR}:"

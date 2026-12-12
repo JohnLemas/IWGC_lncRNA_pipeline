@@ -9,7 +9,7 @@ set -euo pipefail
 
 # Paths
 source "${CONFIG:-${SLURM_SUBMIT_DIR:-.}/config.sh}"   # all paths come from config.sh
-IMAGE="$RBIO_SIF"
+IMAGE="$LNCFINDER_SIF"   # lncfinder.sif: its runscript is lncFinder.R itself (no subcommand)
 
 # Inputs
 OUTPUT_DIR="$LNCFINDER_DIR"
@@ -32,10 +32,10 @@ echo "Selected Model: $MODEL_TYPE"
 echo "=========================================================="
 date
 
-# Run the unified R script inside the container
+# Run lncFinder.R inside the container
 singularity run \
     --bind "$BIND_DIR" \
-    "$IMAGE" lnc_predict \
+    "$IMAGE" \
     --fasta "$INPUT_FASTA" \
     --out "$OUTPUT_CSV" \
     --cores "$SLURM_CPUS_PER_TASK" \

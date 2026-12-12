@@ -16,7 +16,7 @@ set -eo pipefail
 source "${CONFIG:-${SLURM_SUBMIT_DIR:-.}/config.sh}"   # all paths come from config.sh
 
 # R parsing image for output files
-IMAGE="$RBIO_SIF"
+IMAGE="$IWGC_LNC_SIF"
 
 # Directory for the intersection outputs (IDs + per-tool summary)
 mkdir -p "$INT_CLASS_DIR"

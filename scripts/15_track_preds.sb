@@ -33,7 +33,7 @@ TRACK_FILE="${OUT_DIR}/candidate.tracking"
 
 CANDIDATE_FASTA="$CANDIDATES_FASTA"
 
-IMAGE="$RBIO_SIF"
+IMAGE="$IWGC_LNC_SIF"
 
 cmd_track="singularity run $IMAGE track \
     -t \"$TRACK_FILE\" \

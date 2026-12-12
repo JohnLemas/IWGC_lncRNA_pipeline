@@ -14,7 +14,7 @@
 # table on transcript_id, the same way it already joins in the tracking summary.
 
 source "${CONFIG:-${SLURM_SUBMIT_DIR:-.}/config.sh}"   # all paths come from config.sh
-IMAGE="$RBIO_SIF"
+IMAGE="$IWGC_LNC_SIF"
 
 OUT_DIR="$STRINGTIE_DIR"
 OUT_PREFIX="$TPM_PREFIX"
