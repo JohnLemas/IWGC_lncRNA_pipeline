@@ -63,16 +63,28 @@ if [ "$MODEL_MODE" = "funnel" ]; then
 fi
 [ -s "$INPUT_FASTA" ] || { echo "ERROR: LncFinder input missing or empty: $INPUT_FASTA" >&2; exit 1; }
 
+# Model arguments: plant_ss needs the directory holding the retrained model + frequencies
+MODEL_ARGS=(--model "$MODEL_TYPE")
+if [ "$MODEL_TYPE" = "plant_ss" ]; then
+    : "${LNCFINDER_MODEL_DIR:?LNCFINDER_MODEL_DIR must be set in config.sh for plant_ss}"
+    for f in Plant_model_SS_final.rds frequencies_SS_final.rds; do
+        [ -s "${LNCFINDER_MODEL_DIR}/${f}" ] || { echo "ERROR: missing ${LNCFINDER_MODEL_DIR}/${f}" >&2; exit 1; }
+    done
+    MODEL_ARGS+=(--model_dir "$LNCFINDER_MODEL_DIR")
+fi
+
 # Run lncFinder.R inside the container
-singularity run \
+if singularity run \
     --bind "$BIND_DIR" \
     "$IMAGE" \
     --fasta "$INPUT_FASTA" \
     --out "$OUTPUT_CSV" \
     --cores "$SLURM_CPUS_PER_TASK" \
-    --model "$MODEL_TYPE"
-
-EXIT_CODE=$?
+    "${MODEL_ARGS[@]}"; then
+    EXIT_CODE=0
+else
+    EXIT_CODE=$?
+fi
 
 echo "=========================================================="
 if [ $EXIT_CODE -eq 0 ]; then
@@ -82,3 +94,4 @@ else
 fi
 echo "=========================================================="
 date
+exit "$EXIT_CODE"

@@ -146,7 +146,8 @@ LNCBOOST_FEATURES="${LNCBOOST_DIR}/${SPEC}_features.csv"
 LNCBOOST_PREDS="${LNCBOOST_DIR}/${SPEC}_predictions.txt"
 
 # 13 LncFinder
-LNCFINDER_MODEL="wheat"                                          # wheat, human, or mouse
+LNCFINDER_MODEL="plant_ss"    # wheat | human | mouse | plant_ss
+LNCFINDER_MODEL_DIR="/mnt/scratch/lemasjoh/BASF/lncRNA_met_dev/repo/retraining/outputs/train_SS"
 LNCFINDER_DIR="${OUTPUT_ROOT}/08_lncFinder${MODE_SUFFIX}"
 LNCFINDER_CSV="${LNCFINDER_DIR}/${SPEC}_lncFinder_results.csv"
 
