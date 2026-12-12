@@ -7,38 +7,47 @@ suppressPackageStartupMessages({
   library(stringr)
 })
 
+# 1. Define command-line options
 option_list <- list(
   make_option(c("-t", "--tracking"), type = "character", default = NULL,
               help = "Path to the gffcompare candidate.tracking file [REQUIRED]", metavar = "file"),
   make_option(c("-l", "--list"), type = "character", default = NULL,
               help = "Path to the assembly file list used as gffcompare -i input [REQUIRED]", metavar = "file"),
   make_option(c("-f", "--fasta"), type = "character", default = NULL,
-              help = "Path to FASTA of transcript IDs to track [REQUIRED]", metavar = "file"),
+              help = "Path to FASTA of transcript IDs to track (full candidate set or a filtered subset) [REQUIRED]", metavar = "file"),
   make_option(c("-m", "--metadata"), type = "character", default = NULL,
-              help = "Path to sample metadata (col1 = read ID, col2 = sample name, col3 = tissue) [REQUIRED]", metavar = "file"),
+              help = "Path to sample metadata, tab-separated, no header (col1 = read ID, col2 = sample name, col3 = tissue type) [REQUIRED]", metavar = "file"),
   make_option(c("-o", "--out"), type = "character", default = NULL,
-              help = "Path for output tracking summary TSV [REQUIRED]", metavar = "file")
+              help = "Path for the output tracking summary TSV [REQUIRED]", metavar = "file")
 )
 
 opt_parser <- OptionParser(option_list = option_list)
 opt <- parse_args(opt_parser)
 
+# 2. Validate input arguments
 required <- c("tracking", "list", "fasta", "metadata", "out")
 missing <- required[vapply(required, function(x) is.null(opt[[x]]), logical(1))]
 if (length(missing) > 0) {
   print_help(opt_parser)
-  stop(paste0("Error: missing required argument(s): ", paste(paste0("--", missing), collapse = ", ")), call. = FALSE)
+  stop(paste0("Error: missing required argument(s): ",
+              paste(paste0("--", missing), collapse = ", ")), call. = FALSE)
 }
 
 for (f in c(opt$tracking, opt$list, opt$fasta, opt$metadata)) {
-  if (!file.exists(f)) stop(paste0("Error: input file '", f, "' does not exist."), call. = FALSE)
+  if (!file.exists(f)) {
+    stop(paste0("Error: input file '", f, "' does not exist."), call. = FALSE)
+  }
 }
 
-meta <- read_tsv(opt$metadata, col_names = FALSE, col_types = cols(.default = "c"), show_col_types = FALSE)
+# 3. Load sample metadata (col1 = read/sample ID, col2 = sample name, col3 = tissue type)
+meta <- read_tsv(opt$metadata, col_names = FALSE,
+                 col_types = cols(.default = "c"), show_col_types = FALSE)
 if (ncol(meta) < 3) {
-  stop("Error: metadata file must have at least three tab-separated columns.", call. = FALSE)
+  stop("Error: metadata file must have at least three tab-separated columns (read ID, sample name, tissue type).",
+       call. = FALSE)
 }
 
+# Tissue comes straight from metadata column 3 (no code translation).
 meta <- meta %>%
   select(Read_ID = 1, Sample_Name = 2, Tissue = 3) %>%
   mutate(
@@ -48,13 +57,26 @@ meta <- meta %>%
   ) %>%
   filter(!is.na(Sample_Name), Sample_Name != "")
 
+if (anyDuplicated(meta$Sample_Name) > 0) {
+  warning("Duplicate sample names in metadata; the last entry for each is used.", call. = FALSE)
+}
+n_no_tissue <- sum(is.na(meta$Tissue))
+if (n_no_tissue > 0) {
+  warning(n_no_tissue, " metadata row(s) have an empty tissue column (col 3); ",
+          "those samples will not contribute a tissue.", call. = FALSE)
+}
+
 sample_to_read_id <- setNames(meta$Read_ID, meta$Sample_Name)
 sample_to_tissue <- setNames(meta$Tissue, meta$Sample_Name)
 
 cat("Loaded tissue/sample metadata for", nrow(meta), "samples\n")
 
+# 4. Target transcript IDs from the FASTA
 fasta_lines <- read_lines(opt$fasta)
 headers <- fasta_lines[str_detect(fasta_lines, "^>")]
+
+# Take the first whitespace-delimited token of each header, then if it is
+# pipe-delimited keep the last field (e.g. "gene|MSTRG.1.1" -> "MSTRG.1.1").
 first_tokens <- str_remove(str_trim(headers), "^>")
 first_tokens <- vapply(str_split(first_tokens, "\\s+"), function(x) x[1], character(1))
 
@@ -69,11 +91,18 @@ validated_ids <- unique(vapply(first_tokens, function(tok) {
 
 cat("Loaded", length(validated_ids), "transcript IDs to target\n")
 
+# 5. Map tracking file column positions to sample identifiers
+# Strip the "_assembled.gtf" suffix but keep the full sample name intact,
+# e.g. "sdl_rt_2_assembled.gtf" -> "sdl_rt_2". Splitting on the first
+# underscore would collapse distinct tissue/replicate samples together.
 list_entries <- str_trim(read_lines(opt$list))
 list_entries <- list_entries[list_entries != ""]
 sample_names <- str_remove(basename(list_entries), "_assembled\\.(gtf|gff3?|gff)$")
 
 cat("Loaded", length(sample_names), "sample identifiers from the assembly list\n")
+
+# 6. Scan the tracking matrix
+cat("Extracting per-transcript tracking info for target sequences...\n")
 
 track_lines <- read_lines(opt$tracking)
 parts_list <- str_split(track_lines, "\t")
@@ -123,11 +152,18 @@ rows <- lapply(parts_list, function(parts) {
 rows <- rows[!vapply(rows, is.null, logical(1))]
 
 if (length(rows) == 0) {
-  stop("Error: no rows extracted. Verify FASTA IDs match tracking file IDs.", call. = FALSE)
+  stop("Error: no rows extracted. Verify that your FASTA IDs exactly match the tracking file IDs.",
+       call. = FALSE)
 }
 
+# 7. Compile, sort (tissue breadth first, then sample count), and write
 final_df <- bind_rows(rows) %>%
   arrange(desc(Tissue_Count), desc(Sample_Count))
 
 write_tsv(final_df, opt$out, na = "NA")
+
 cat("Tracking summary written to:", opt$out, "\n")
+cat("Rows:", nrow(final_df), " Columns:", ncol(final_df), "\n")
+cat("\nTop 10 candidates by tissue breadth:\n")
+print(as.data.frame(head(final_df[, c("Predicted_Gene_ID", "Sample_Count", "Tissue_Count", "Tissue_Types")], 10)),
+      row.names = FALSE)

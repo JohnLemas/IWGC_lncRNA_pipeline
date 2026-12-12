@@ -1,6 +1,11 @@
 #!/usr/bin/env Rscript
 suppressPackageStartupMessages({
-  library(tidyverse)
+  # Only the packages used below (not the tidyverse metapackage) keeps iwgc_lnc.sif small.
+  library(dplyr)
+  library(readr)
+  library(stringr)
+  library(purrr)
+  library(tibble)
   library(optparse)
 })
 
@@ -14,7 +19,9 @@ option_list <- list(
   make_option(c("-b", "--boost"), type="character", help="lncBoost output (TSV)"),
   make_option(c("-l", "--lncfinder"), type="character", help="LncFinder output (CSV)"),
   make_option(c("-d", "--diamond"), type="character", help="DIAMOND output (TSV)"),
-  make_option(c("-o", "--out"), type="character", default="consensus", help="Output prefix")
+  make_option(c("-o", "--out"), type="character", default="consensus", help="Output prefix"),
+  make_option("--no_summary", action="store_true", default=FALSE,
+              help="Skip the per-tool pass/fail summary table (funnel mode, where later tools only see earlier survivors)")
 )
 
 opt <- parse_args(OptionParser(option_list=option_list))
@@ -117,7 +124,20 @@ final_ids <- unname(canonical_lookup[final_ids_norm])
 write_lines(final_ids, paste0(opt$out, "_final_ids.txt"))
 cat("\n--- FINAL CONSENSUS COUNT:", length(final_ids), "---\n")
 
-# Build and save Summary Table
+# Save each tool's own list of passing IDs (original-cased, one per line, before any intersection).
+# Written only for the tools that were provided: <out>_feelnc_lnc_ids.txt, <out>_cpat_noncoding_ids.txt,
+# <out>_lncfinder_lnc_ids.txt, <out>_lncboost_lnc_ids.txt
+if(!is.null(feelnc_ids)) write_lines(unique(feelnc_ids), paste0(opt$out, "_feelnc_lnc_ids.txt"))
+if(!is.null(cpat_ids))   write_lines(unique(cpat_ids),   paste0(opt$out, "_cpat_noncoding_ids.txt"))
+if(!is.null(lncf_ids))   write_lines(unique(lncf_ids),   paste0(opt$out, "_lncfinder_lnc_ids.txt"))
+if(!is.null(boost_ids))  write_lines(unique(boost_ids),  paste0(opt$out, "_lncboost_lnc_ids.txt"))
+
+# Build and save Summary Table (skipped with --no_summary)
+if (isTRUE(opt$no_summary)) {
+  cat("Skipping summary table (--no_summary)\n")
+  cat("Process complete. Results saved with prefix:", opt$out, "\n")
+  quit(save = "no", status = 0)
+}
 cat("Building summary table...\n")
 all_ids_norm <- unique(unlist(provided_norm, use.names = FALSE))
 all_ids <- unname(canonical_lookup[all_ids_norm])

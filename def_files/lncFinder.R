@@ -13,7 +13,20 @@ option_list <- list(
   make_option(c("-p", "--cores"), type = "integer", default = 1,
               help = "Number of parallel CPU cores to use [default %default]", metavar = "integer"),
   make_option(c("-m", "--model"), type = "character", default = "wheat",
-              help = "Model type: 'wheat' (only plant-trained model LncFinder ships), 'human', or 'mouse' [default %default]",
+              help = paste0("Model: 'plant_ss' (retrained plant model with secondary structure; ",
+                            "needs --model_dir or --model_url), 'wheat', 'human', 'mouse', or the ",
+                            "path to a custom model .rds (then --freq is required) [default %default]"),
+              metavar = "character"),
+  make_option("--freq", type = "character", default = NULL,
+              help = "Frequencies .rds matching a custom model (only with -m <path>)",
+              metavar = "character"),
+  make_option("--model_dir", type = "character", default = Sys.getenv("LNCFINDER_MODEL_DIR", ""),
+              help = paste0("Directory holding Plant_model_SS_final.rds and frequencies_SS_final.rds ",
+                            "for -m plant_ss [default: $LNCFINDER_MODEL_DIR]"),
+              metavar = "character"),
+  make_option("--model_url", type = "character", default = Sys.getenv("LNCFINDER_MODEL_URL", ""),
+              help = paste0("Base URL to download the two plant_ss files from when they are missing ",
+                            "from --model_dir (saved into --model_dir) [default: $LNCFINDER_MODEL_URL]"),
               metavar = "character")
 )
 opt <- parse_args(OptionParser(option_list = option_list))
@@ -22,27 +35,57 @@ if (is.null(opt$fasta) || is.null(opt$out)) {
 }
 
 # ==========================================
-# VALIDATE MODEL CHOICE
+# RESOLVE MODEL
 # ==========================================
-# LncFinder only ships three pre-built models: human, mouse, wheat.
-# There is no "dicot", "A.thaliana", or "other" model in this package.
-# For dicots (e.g. soybean / g.max), "wheat" is the closest available option
-# (it's the only plant-trained model), but it was trained on a monocot, so
-# expect reduced accuracy relative to a model trained on dicot sequences.
-# For real accuracy on a dicot species, train a custom model with
-# make_frequencies() + build_model() using a dicot reference transcriptome.
-model_type <- tolower(opt$model)
-valid_models <- c("wheat", "human", "mouse")
-if (!(model_type %in% valid_models)) {
-  stop(sprintf(paste0(
-    "CRITICAL ERROR: Invalid model '%s'. LncFinder only ships pre-built models for: %s.\n",
-    "  There is no dicot/A.thaliana/other model in this package.\n",
-    "  For dicot species, use 'wheat' as the closest available option, or train\n",
-    "  a custom model with make_frequencies()/build_model() on your own reference data.\n"
-  ), opt$model, paste(valid_models, collapse = ", ")), call. = FALSE)
+model_arg <- opt$model
+model_key <- tolower(model_arg)
+
+if (model_key %in% c("wheat", "human", "mouse")) {
+  model_label <- model_key
+  freq_file   <- model_key
+  svm_mod     <- model_key
+
+} else if (model_key == "plant_ss") {
+  model_label <- "plant_ss"
+  if (!nzchar(opt$model_dir))
+    stop(paste0("CRITICAL ERROR: -m plant_ss needs --model_dir (a directory to read from, and to ",
+                "download into if --model_url is given).\n"), call. = FALSE)
+  if (!dir.exists(opt$model_dir)) dir.create(opt$model_dir, recursive = TRUE)
+  need <- c("Plant_model_SS_final.rds", "frequencies_SS_final.rds")
+  paths <- file.path(opt$model_dir, need)
+  missing <- !file.exists(paths)
+  if (any(missing)) {
+    if (!nzchar(opt$model_url))
+      stop(sprintf(paste0("CRITICAL ERROR: %s not found in %s and no --model_url given.\n"),
+                   paste(need[missing], collapse = ", "), opt$model_dir), call. = FALSE)
+    for (k in which(missing)) {
+      url <- paste0(sub("/+$", "", opt$model_url), "/", need[k])
+      cat(sprintf(">>> Downloading %s\n", url))
+      ok <- tryCatch({
+        download.file(url, paths[k], mode = "wb", quiet = TRUE)
+        # confirm it is a readable RDS (guards against HTML error pages / LFS pointer files)
+        invisible(readRDS(paths[k])); TRUE
+      }, error = function(e) { message("    failed: ", conditionMessage(e)); FALSE },
+         warning = function(w) { message("    failed: ", conditionMessage(w)); FALSE })
+      if (!ok) {
+        if (file.exists(paths[k])) file.remove(paths[k])
+        stop(sprintf("CRITICAL ERROR: could not download a valid RDS from %s\n", url), call. = FALSE)
+      }
+    }
+  }
+  svm_mod   <- readRDS(paths[1])
+  freq_file <- readRDS(paths[2])
+
+} else {
+  if (!file.exists(model_arg))
+    stop(sprintf("CRITICAL ERROR: '%s' is not plant_ss/wheat/human/mouse or an existing .rds file.\n",
+                 model_arg), call. = FALSE)
+  if (is.null(opt$freq) || !file.exists(opt$freq))
+    stop("CRITICAL ERROR: a custom model needs --freq pointing to its frequencies .rds.\n", call. = FALSE)
+  model_label <- model_arg
+  svm_mod     <- readRDS(model_arg)
+  freq_file   <- readRDS(opt$freq)
 }
-freq_file <- model_type
-svm_mod   <- model_type
 
 # Ensure output directory exists
 output_dir <- dirname(opt$out)
@@ -82,18 +125,15 @@ SS_Raw <- run_RNAfold(
   parallel.cores = opt$cores
 )
 
-# IMPORTANT: do NOT wrap this in as.data.frame(). run_RNAfold() returns a
-# list structured for direct use by lnc_finder(format = "SS") - each element
-# is a per-sequence vector (raw seq, dot-bracket structure, MFE, etc).
-# Coercing that list to a data.frame transposes it: sequences become columns
-# and the handful of per-sequence fields become rows, so nrow() ends up
-# reporting the field count (e.g. 3) instead of the sequence count.
-cat(sprintf(">>> Successfully folded %d sequences with RNAfold.\n", length(SS_Raw)))
+# IMPORTANT: do NOT wrap this in as.data.frame() or combine pieces with c().
+# run_RNAfold() returns a 3-row data.frame (sequence / structure / MFE) with one
+# column per sequence; lnc_finder(format = "SS") expects exactly that structure.
+cat(sprintf(">>> Successfully folded %d sequences with RNAfold.\n", ncol(SS_Raw)))
 
 # ==========================================
 # STEP 3: RUN LNCFINDER SVM PREDICTION
 # ==========================================
-cat(sprintf(">>> [Step 3] Running LncFinder SVM model using selected model profile: '%s'...\n", model_type))
+cat(sprintf(">>> [Step 3] Running LncFinder SVM model using selected model profile: '%s'...\n", model_label))
 
 results <- lnc_finder(
   Sequences        = SS_Raw,
@@ -107,12 +147,7 @@ results <- lnc_finder(
 # ==========================================
 # SAVE RESULTS
 # ==========================================
-# Convert row names (sequence IDs) into an explicit column
 results$Sequence_ID <- rownames(results)
-
-# Reorder columns so Sequence_ID is first
 results <- results[, c("Sequence_ID", setdiff(colnames(results), "Sequence_ID"))]
-
-# Save without R's automatic row index column
 write.csv(results, opt$out, row.names = FALSE)
 cat(">>> Success! Results saved to:\n\t", opt$out, "\n")

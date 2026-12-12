@@ -1,0 +1,90 @@
+Bootstrap: docker
+From: ubuntu:22.04
+
+# iwgc_lnc.sif - everything R-based EXCEPT LncFinder/ViennaRNA (see lncfinder.def).
+# The R scripts are baked in, so rebuilding after a script edit is quick.
+#
+# Build (from anywhere; paths below are absolute):
+#   apptainer build --mksquashfs-args "-comp gzip" iwgc_lnc.sif iwgc_lnc.def
+
+%files
+    /Users/jmlemas/Documents/BASF/build_images/iwgc_lnc/intersect_ids.R /usr/local/bin/intersect_ids.R
+    /Users/jmlemas/Documents/BASF/build_images/iwgc_lnc/intersect_lncRNA_TE.R /usr/local/bin/intersect_lncRNA_TE.R
+    /Users/jmlemas/Documents/BASF/build_images/iwgc_lnc/build_final_annotation.R /usr/local/bin/build_final_annotation.R
+    /Users/jmlemas/Documents/BASF/build_images/iwgc_lnc/parse_gffcompare_tracking.R /usr/local/bin/parse_gffcompare_tracking.R
+    /Users/jmlemas/Documents/BASF/build_images/iwgc_lnc/parse_tpm_matrix.R /usr/local/bin/parse_tpm_matrix.R
+
+%environment
+    export LC_ALL=C.UTF-8
+    export LANG=C.UTF-8
+    export PATH=/usr/local/bin:$PATH
+
+%post
+    export DEBIAN_FRONTEND=noninteractive
+
+    # 1. System libraries, build tools (removed again below) and the R packages the scripts load
+    apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        build-essential \
+        gfortran \
+        pkg-config \
+        libcurl4-openssl-dev \
+        libssl-dev \
+        libxml2-dev \
+        zlib1g-dev \
+        libbz2-dev \
+        liblzma-dev \
+        libdeflate-dev \
+        r-base-core \
+        r-recommended \
+        r-cran-optparse \
+        r-cran-dplyr \
+        r-cran-readr \
+        r-cran-stringr \
+        r-cran-stringi \
+        r-cran-purrr \
+        r-cran-tibble \
+        r-cran-tidyr \
+        && apt-get clean \
+        && rm -rf /var/lib/apt/lists/*
+
+    # 2. Bioconductor packages needed by intersect_lncRNA_TE.R and parse_tpm_matrix.R
+    Rscript -e "install.packages('BiocManager', repos='https://cloud.r-project.org')"
+    Rscript -e "BiocManager::install(c('rtracklayer', 'GenomicRanges'), update = FALSE, ask = FALSE)"
+
+    # BiocManager::install only warns when a package fails, so check right here, while the compilers are still
+    # installed, and print what went wrong instead of failing later at the final check.
+    Rscript -e "library(rtracklayer); library(GenomicRanges)" || { echo "ERROR: rtracklayer/GenomicRanges failed to install (see BiocManager output above)"; exit 1; }
+
+    # 3. Drop the compilers (keeps the runtime libraries), then verify EVERY package the scripts load.
+    #    Doing the check after the purge means a package that secretly needed a compiler fails the build here.
+    apt-get purge -y build-essential gfortran pkg-config && apt-get clean && rm -rf /var/lib/apt/lists/*
+    Rscript -e 'for (p in c("optparse","dplyr","readr","stringr","stringi","purrr","tibble","tidyr","rtracklayer","GenomicRanges")) library(p, character.only = TRUE)' \
+        || { echo "ERROR: a required R package failed to load"; exit 1; }
+
+    # 4. Scripts world-readable and executable
+    chmod -R 755 /usr/local/bin/
+
+%runscript
+    if [ "$1" = "intersect" ]; then
+        shift
+        exec Rscript /usr/local/bin/intersect_ids.R "$@"
+    elif [ "$1" = "intersect_te" ]; then
+        shift
+        exec Rscript /usr/local/bin/intersect_lncRNA_TE.R "$@"
+    elif [ "$1" = "finalize" ]; then
+        shift
+        exec Rscript /usr/local/bin/build_final_annotation.R "$@"
+    elif [ "$1" = "track" ]; then
+        shift
+        exec Rscript /usr/local/bin/parse_gffcompare_tracking.R "$@"
+    elif [ "$1" = "tpm" ]; then
+        shift
+        exec Rscript /usr/local/bin/parse_tpm_matrix.R "$@"
+    else
+        echo "Usage: singularity run iwgc_lnc.sif [intersect|intersect_te|finalize|track|tpm] [options]"
+    fi
+
+%labels
+    Author "lemasjoh"
+    Description "R tools for the lncRNA pipeline: intersect, intersect_te, finalize, track, tpm (LncFinder lives in lncfinder.sif)."
