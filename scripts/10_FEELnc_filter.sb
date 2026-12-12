@@ -12,6 +12,7 @@
 #   stranded   = at least ONE supporting sample is R-stranded or F-stranded (metadata col 5)
 #   unstranded = ALL supporting samples are unstranded (no stranded evidence for the transcript)
 #
+# Afterwards the survivors' sequences are written to $FEELNC_FASTA, which the models read in funnel mode.
 # Support comes from the tissue-tracking summary (step 15), which must be finished before this runs.
 #   stranded   -> --monoex=-1  (FEELNC_MONOEX_STRANDED)
 #   unstranded -> --monoex=1   (FEELNC_MONOEX_UNSTRANDED): ALL monoexonic transcripts are kept so they can
@@ -38,6 +39,7 @@ FEELNC_DIR="$FEELNC_HOME"
 MONOEX_STRANDED="${FEELNC_MONOEX_STRANDED:--1}"
 MONOEX_UNSTRANDED="${FEELNC_MONOEX_UNSTRANDED:-1}"
 
+FEELNC_FASTA_OUT="$FEELNC_FASTA"          # CANDIDATES_FASTA cut down to the survivors; read by CPAT / lncBoost / DIAMOND in funnel mode
 SPLIT_DIR="${OUTPUT_DIR}/strand_split"
 STRAND_CLASS_TSV="${STRAND_CLASS_TSV:-${OUTPUT_DIR}/candidate_strand_class.tsv}"
 SUPPORT_TSV="${SPLIT_DIR}/candidate_support_class.tsv"
@@ -47,9 +49,9 @@ OUT_STR="${SPLIT_DIR}/feelnc.stranded.gtf"
 OUT_UNSTR="${SPLIT_DIR}/feelnc.unstranded.gtf"
 
 # A non-empty $OUTPUT_GTF means "done" to the submit scripts, so only ever create it at the very end.
-trap 'rm -f "${OUT_STR}.partial" "${OUT_UNSTR}.partial" "${OUTPUT_GTF}.partial"' EXIT
+trap 'rm -f "${OUT_STR}.partial" "${OUT_UNSTR}.partial" "${OUTPUT_GTF}.partial" "${FEELNC_FASTA_OUT}.partial"' EXIT
 
-for f in "$METADATA" "$TRACKING_SUMMARY" "$INPUT_GTF"; do
+for f in "$METADATA" "$TRACKING_SUMMARY" "$INPUT_GTF" "$CANDIDATES_FASTA"; do
     [ -s "$f" ] || { echo "ERROR: required input missing or empty: $f (is the tissue-tracking step done?)" >&2; exit 1; }
 done
 
@@ -145,6 +147,16 @@ run_filter "$IN_UNSTR" "$OUT_UNSTR" "$MONOEX_UNSTRANDED" unstranded
 # 5. Combine into the single file the intersection step reads
 cat "$OUT_STR" "$OUT_UNSTR" > "${OUTPUT_GTF}.partial"
 [ -s "${OUTPUT_GTF}.partial" ] || { echo "ERROR: FEELnc_filter produced an empty combined file" >&2; exit 1; }
+
+# 6. Sequences of the survivors. The FASTA goes in place first; the GTF is the last thing written because the
+#    submit scripts treat it (together with the FASTA) as "done".
+grep -o 'transcript_id "[^"]*"' "${OUTPUT_GTF}.partial" | cut -d'"' -f2 | sort -u > "${SPLIT_DIR}/feelnc_survivor_ids.txt"
+N_IDS=$(wc -l < "${SPLIT_DIR}/feelnc_survivor_ids.txt")
+singularity exec -B "$BIND_DIR" "$SEQKIT_SIF" seqkit grep -f "${SPLIT_DIR}/feelnc_survivor_ids.txt" "$CANDIDATES_FASTA" > "${FEELNC_FASTA_OUT}.partial"
+N_FA=$(grep -c '>' "${FEELNC_FASTA_OUT}.partial" || true)
+echo "FEELnc survivors: ${N_IDS} transcripts, ${N_FA} FASTA records"
+[ "$N_FA" -eq "$N_IDS" ] || { echo "ERROR: ${N_IDS} survivor IDs but ${N_FA} sequences found in ${CANDIDATES_FASTA}" >&2; exit 1; }
+mv "${FEELNC_FASTA_OUT}.partial" "$FEELNC_FASTA_OUT"
 mv "${OUTPUT_GTF}.partial" "$OUTPUT_GTF"
 
 echo "FEELnc filtering complete: $OUTPUT_GTF"

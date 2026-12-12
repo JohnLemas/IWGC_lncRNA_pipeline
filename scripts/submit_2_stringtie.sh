@@ -34,7 +34,7 @@ fi
 need_file "$REF_ANN"  "mRNA GTF (config: REF_ANN)"
 check_gtf_ids "$REF_ANN"
 need_file "$GENOME"   "genome fasta (config: GENOME)"
-need_file "$RBIO_SIF" "R tools image (config: RBIO_SIF)"
+need_file "$IWGC_LNC_SIF" "R tools image (config: IWGC_LNC_SIF)"
 preflight_done
 
 bam_ok()        { local n=${NEW_IDS[$1]}; [[ -s "${STAR_DIR}/${n}_Aligned.sortedByCoord.out.bam" && -s "${STAR_DIR}/${n}_Aligned.sortedByCoord.out.bam.bai" ]]; }

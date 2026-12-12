@@ -35,14 +35,20 @@ DIAMOND="$DIAMOND_OUT"
 
 echo -e ">>>Intersect:\nInput files:\n${FEELnc}\n${CPAT}\n${lncFinder}\n${lncBoost}\n${DIAMOND}\n...\n"
 
+# funnel mode: the models already ran on the survivors of the stage before, so the per-tool pass/fail table is not
+# meaningful and is skipped. all mode (benchmarking): every model ran on every candidate, so the table is written.
+NO_SUMMARY=""
+if [ "$MODEL_MODE" = "funnel" ]; then NO_SUMMARY="--no_summary"; fi
+
 # Pass the flags directly to the image
-cmd1="singularity run $IMAGE intersect -f $FEELnc -c $CPAT -l $lncFinder -b $lncBoost -d $DIAMOND -o $INT_PFX" # save run command in log file
+cmd1="singularity run $IMAGE intersect -f $FEELnc -c $CPAT -l $lncFinder -b $lncBoost -d $DIAMOND -o $INT_PFX $NO_SUMMARY" # save run command in log file
 
 echo -e ">>> Running intersect script...\n${cmd1}\n"
 $cmd1
 
 [ -s "$FINAL_IDS" ] || { echo "ERROR: no transcripts passed all filters (${FINAL_IDS} is missing or empty)" >&2; exit 1; }
 
-echo -e ">>>Intersect:\nIntersection complete.\nlncRNA IDs ($(wc -l < "$FINAL_IDS") transcripts):\n${FINAL_IDS}\nTool summary:\n${INT_PFX}_intersection_summary.csv\n"
+echo -e ">>>Intersect (mode: ${MODEL_MODE}):\nIntersection complete.\nlncRNA IDs ($(wc -l < "$FINAL_IDS") transcripts):\n${FINAL_IDS}\n"
+if [ -z "$NO_SUMMARY" ]; then echo -e "Tool summary:\n${INT_PFX}_intersection_summary.csv\n"; fi
 
 date

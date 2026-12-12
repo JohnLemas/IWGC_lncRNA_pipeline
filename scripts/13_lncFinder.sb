@@ -13,7 +13,7 @@ IMAGE="$LNCFINDER_SIF"   # lncfinder.sif: its runscript is lncFinder.R itself (n
 
 # Inputs
 OUTPUT_DIR="$LNCFINDER_DIR"
-INPUT_FASTA="$CANDIDATES_FASTA"
+INPUT_FASTA="$LNCFINDER_FASTA"   # funnel: gated sequences built below; all: every StringTie candidate
 OUTPUT_CSV="$LNCFINDER_CSV"
 
 mkdir -p ${OUTPUT_DIR}
@@ -29,8 +29,39 @@ echo "Job ID: $SLURM_JOB_ID"
 echo "Allocated Cores: $SLURM_CPUS_PER_TASK"
 echo "Allocated Memory: $SLURM_MEM_PER_NODE MB"
 echo "Selected Model: $MODEL_TYPE"
+echo "Workflow mode: $MODEL_MODE   Input: $INPUT_FASTA"
 echo "=========================================================="
 date
+
+# ---- Funnel mode only: build the LncFinder input first ----
+# LncFinder (RNAfold) is the slowest model, so in funnel mode it only gets transcripts that passed
+#   FEELnc AND CPAT-plant AND PlantLncBoost AND no DIAMOND protein hit.
+# The intersect script computes exactly that when given those four inputs and no LncFinder file
+# (--no_summary: the per-tool table is only used in MODEL_MODE=all).
+# In MODEL_MODE=all, INPUT_FASTA is simply every StringTie candidate and this block is skipped.
+if [ "$MODEL_MODE" = "funnel" ]; then
+    for f in "$FEELNC_GTF" "$CPAT_OUT" "$LNCBOOST_PREDS" "$DIAMOND_OUT" "$CANDIDATES_FASTA"; do
+        [ -s "$f" ] || { echo "ERROR: missing or empty gate input: $f" >&2; exit 1; }
+    done
+    # Remove half-built gate files on failure, so a rerun starts clean
+    trap '[ $? -eq 0 ] || rm -f "$GATE_IDS" "${INPUT_FASTA}.partial" "$INPUT_FASTA"' EXIT
+
+    echo -e ">>> Gate: FEELnc + CPAT + lncBoost, minus DIAMOND protein hits\n"
+    singularity run -B "$BIND_DIR" "$IWGC_LNC_SIF" intersect \
+        -f "$FEELNC_GTF" -c "$CPAT_OUT" -b "$LNCBOOST_PREDS" -d "$DIAMOND_OUT" \
+        -o "$GATE_PFX" --no_summary
+    [ -s "$GATE_IDS" ] || { echo "ERROR: no transcripts passed FEELnc + CPAT + lncBoost + DIAMOND ($GATE_IDS missing or empty)" >&2; exit 1; }
+    N_IDS=$(sort -u "$GATE_IDS" | wc -l)
+
+    echo -e ">>> Pulling ${N_IDS} sequences for LncFinder\n"
+    singularity exec -B "$BIND_DIR" "$SEQKIT_SIF" seqkit grep -f "$GATE_IDS" "$CANDIDATES_FASTA" > "${INPUT_FASTA}.partial"
+    N_FA=$(grep -c '>' "${INPUT_FASTA}.partial" || true)
+    echo "IDs: ${N_IDS}  FASTA records: ${N_FA}"
+    [ "$N_FA" -eq "$N_IDS" ] || { echo "ERROR: ${N_IDS} gated IDs but ${N_FA} sequences found" >&2; exit 1; }
+    mv "${INPUT_FASTA}.partial" "$INPUT_FASTA"
+    echo "Gate complete: $INPUT_FASTA"
+fi
+[ -s "$INPUT_FASTA" ] || { echo "ERROR: LncFinder input missing or empty: $INPUT_FASTA" >&2; exit 1; }
 
 # Run lncFinder.R inside the container
 singularity run \

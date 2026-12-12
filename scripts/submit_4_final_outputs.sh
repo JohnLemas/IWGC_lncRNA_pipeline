@@ -1,5 +1,5 @@
 #!/bin/bash
-# Phase 4 - intersect model calls, then build the final deliverables (sequences, GTFs, classification, TE overlap, annotation tables).
+# Phase 4 - intersect model calls (funnel mode: the final set = what passed LncFinder), then build the final deliverables (sequences, GTFs, classification, TE overlap, annotation tables).
 #
 #   16 intersect  (intersect)  needs: all five model outputs (10-14)
 #   17 finalize   (finalize)   needs: the passing IDs from 16, the candidates GTF/FASTA (07), the TPM summary (09),
@@ -14,10 +14,12 @@
 set -eo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/submit_lib.sh"
 parse_flags "$@"
+echo "Workflow mode: ${MODEL_MODE}"
 
 need_file "$TE_GFF3"    "EDTA TE annotation (config: TE_GFF3)"
 need_file "$REF_ANN"    "mRNA GTF (config: REF_ANN)"
-need_file "$RBIO_SIF"   "R tools image"
+need_file "$IWGC_LNC_SIF" "R tools image (config: IWGC_LNC_SIF)"
+need_file "$SEQKIT_SIF"  "seqkit image"
 need_file "$FEELNC_SIF" "FEELnc image (classifier)"
 need_dir  "$FEELNC_HOME" "FEELnc install (config: FEELNC_HOME)"
 preflight_done
@@ -28,6 +30,7 @@ step_single intersect 16_intersect_classify.sb intersect --done "$FINAL_IDS" \
 step_single finalize 17_finalize.sb finalize \
     --done "$FINAL_ALL_FASTA" "$FINAL_ALL_GTF" "$FINAL_ALL_ANNOTATION" \
            "$FINAL_COL_FASTA" "$FINAL_COL_GTF" "$FINAL_COL_ANNOTATION" "$FINAL_ISOFORM_TABLE" \
-    --need "$FINAL_IDS" "$CANDIDATES_GTF" "$CANDIDATES_FASTA" "$TPM_SUMMARY" "$TRACKING_SUMMARY" "$TE_GFF3" "$REF_ANN"
+           "$FINAL_ALL_EXPRESSION" "$FINAL_COL_EXPRESSION" \
+    --need "$FINAL_IDS" "$CANDIDATES_GTF" "$CANDIDATES_FASTA" "$TPM_MATRIX" "$TPM_SUMMARY" "$TRACKING_SUMMARY" "$METADATA" "$TE_GFF3" "$REF_ANN"
 
 print_status
