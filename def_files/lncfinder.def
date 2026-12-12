@@ -1,0 +1,127 @@
+Bootstrap: docker
+From: ubuntu:22.04
+
+# lncfinder.sif - LncFinder 1.1.6 + ViennaRNA (RNAfold) + wrapper and training scripts.
+# The retrained plant SS model is NOT in the image; the wrapper loads it from a
+# directory or downloads it (see lncFinder.R --help).
+#
+# Build:
+#   apptainer build --mksquashfs-args "-comp gzip" lncfinder.sif lncfinder.def
+#
+# Predict:
+#   singularity run lncfinder.sif -i cands.fasta -o out.csv -p 8 \
+#       -m plant_ss --model_dir /path/to/models
+#   singularity run lncfinder.sif -i cands.fasta -o out.csv -m wheat
+#   singularity run lncfinder.sif -i cands.fasta -o out.csv \
+#       -m /path/Plant_model_SS_final.rds --freq /path/frequencies_SS_final.rds
+# Retrain:
+#   singularity exec lncfinder.sif Rscript /usr/local/bin/train_lncfinder_ss.R --help
+
+%arguments
+    LNCFINDER_VERSION=1.1.6
+
+%files
+    /Users/jmlemas/Documents/BASF/build_images/iwgc_lnc/lncFinder.R /usr/local/bin/lncFinder.R
+    /Users/jmlemas/Documents/BASF/build_images/iwgc_lnc/train_lncfinder_ss.R /usr/local/bin/train_lncfinder_ss.R
+
+%environment
+    export LC_ALL=C.UTF-8
+    export LANG=C.UTF-8
+    export PATH=/usr/local/bin:$PATH
+
+%post
+    export DEBIAN_FRONTEND=noninteractive
+
+    # 1. System packages. caret and its dependency chain come from apt because
+    #    caret (via ggplot2 -> S7) cannot be built from current CRAN sources on
+    #    Ubuntu 22.04's R 4.1.
+    apt-get update && apt-get install -y --no-install-recommends \
+        wget \
+        ca-certificates \
+        build-essential \
+        gfortran \
+        libgomp1 \
+        pkg-config \
+        libcurl4-openssl-dev \
+        libssl-dev \
+        libxml2-dev \
+        zlib1g-dev \
+        libbz2-dev \
+        liblzma-dev \
+        libdeflate-dev \
+        r-base-core \
+        r-recommended \
+        r-cran-optparse \
+        r-cran-seqinr \
+        r-cran-e1071 \
+        r-cran-caret \
+        && apt-get clean \
+        && rm -rf /var/lib/apt/lists/*
+
+    # 2. ViennaRNA from source so RNAfold is on PATH
+    cd /tmp
+    wget https://www.tbi.univie.ac.at/RNA/download/sourcecode/2_7_x/ViennaRNA-2.7.2.tar.gz
+    tar -zxvf ViennaRNA-2.7.2.tar.gz
+    cd ViennaRNA-2.7.2
+    ./configure --without-perl --without-python --without-python3 --disable-all-bind
+    make -j$(nproc)
+    make install
+    cd /tmp
+    rm -rf ViennaRNA-2.7.2*
+
+    # 3. LncFinder from CRAN (plain install.packages: only missing dependencies are
+    #    installed, the apt-provided ones are left alone), then verify the version.
+    Rscript -e "install.packages('LncFinder', repos='https://cloud.r-project.org')"
+    INSTALLED=$(Rscript -e "cat(as.character(packageVersion('LncFinder')))") \
+        || { echo "ERROR: LncFinder failed to install"; exit 1; }
+    echo "LncFinder installed: ${INSTALLED}"
+    if [ "${INSTALLED}" != "{{ LNCFINDER_VERSION }}" ]; then
+        echo "ERROR: expected LncFinder {{ LNCFINDER_VERSION }} but CRAN installed ${INSTALLED}."
+        echo "       The plant SS model was trained with {{ LNCFINDER_VERSION }}. Install that version"
+        echo "       from the CRAN Archive tarball, or retrain with ${INSTALLED}."
+        exit 1
+    fi
+
+    # 4. Drop the compilers, then verify everything still loads
+    apt-get purge -y build-essential gfortran pkg-config && apt-get clean && rm -rf /var/lib/apt/lists/*
+    Rscript -e 'for (p in c("optparse","seqinr","LncFinder")) library(p, character.only = TRUE)' \
+        || { echo "ERROR: a required R package failed to load"; exit 1; }
+    RNAfold --version || { echo "ERROR: RNAfold not on PATH"; exit 1; }
+
+    chmod -R 755 /usr/local/bin/
+
+%test
+    # The wrapper parses its options, and the SS training path
+    # (RNAfold -> make_frequencies -> build_model) works in this LncFinder version.
+    Rscript /usr/local/bin/lncFinder.R --help > /dev/null || exit 1
+    Rscript -e '
+    suppressMessages(library(LncFinder))
+    set.seed(1)
+    rs <- function(n, len) {
+      s <- vapply(seq_len(n), function(i)
+        paste(sample(c("A","C","G","T"), len, TRUE), collapse = ""), character(1))
+      s <- as.list(s); names(s) <- NULL; s
+    }
+    nm <- function(x, p) { names(x) <- paste0(p, seq_along(x)); x }
+    m_ss <- run_RNAfold(nm(rs(40, 300), "m"), RNAfold.path = "RNAfold", parallel.cores = 1)
+    l_ss <- run_RNAfold(nm(rs(40, 300), "l"), RNAfold.path = "RNAfold", parallel.cores = 1)
+    f <- make_frequencies(cds.seq = m_ss, mRNA.seq = m_ss, lncRNA.seq = l_ss,
+                          SS.features = TRUE, cds.format = "SS", lnc.format = "SS",
+                          check.cds = TRUE, ignore.illegal = TRUE)
+    b <- build_model(lncRNA.seq = l_ss, mRNA.seq = m_ss, frequencies.file = f,
+                     SS.features = TRUE, lncRNA.format = "SS", mRNA.format = "SS",
+                     parallel.cores = 1, folds.num = 3, seed = 1,
+                     gamma.range = 2^seq(-5, 0, 2), cost.range = c(1, 4))
+    res <- lnc_finder(m_ss, SS.features = TRUE, format = "SS",
+                      frequencies.file = f, svm.model = b, parallel.cores = 1)
+    stopifnot(nrow(res) == 40)
+    cat("SS pipeline OK\n")
+    '
+
+%runscript
+    exec Rscript /usr/local/bin/lncFinder.R "$@"
+
+%labels
+    Author "lemasjoh"
+    LncFinder_version "1.1.6"
+    Description "LncFinder 1.1.6 + ViennaRNA RNAfold. Run with -m plant_ss --model_dir <dir> for the retrained plant SS model, or -m wheat/human/mouse."
