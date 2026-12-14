@@ -32,6 +32,7 @@ LOG_DIR="${PROJ}/logs"                  # submit scripts write every SLURM log u
 IMG_DIR="${BASE}/images"                # singularity images
 SCRIPTS_DIR="${BASE}/scripts"           # FEELnc, Plant-LncRNA-pipeline-v2, CPAT logit file
 DB_DIR="${BASE}/databases"              # SortMeRNA default db, UniProt/DIAMOND db, barrnap custom db
+MODEL_DIR="${BASE}/model"               # The reformatted CPAT model and retrained lncFinder model
 
 # Singularity bind mount used by the container steps (10, 12, 13).
 # Was hard-coded to /mnt/scratch/lemasjoh; widen this if a tool needs paths outside BASE.
@@ -134,7 +135,7 @@ FEELNC_FASTA="${FEELNC_OUT_DIR}/${SPEC}_FEELnc.fasta"             # 10: CANDIDAT
 
 # 11 CPAT-plant
 CPAT_HEXAMER="${SCRIPTS_DIR}/Plant-LncRNA-pipeline-v2/Model/Plant_Hexamer.tsv"  # hexamer table from the Plant-LncPipe GitHub repo
-CPAT_LOGIT="${SCRIPTS_DIR}/Plant.logit.v2.RData"                 # also from Plant-LncPipe, but re-saved to work with cpat.sif- use this one
+CPAT_LOGIT="${MODEL_DIR}/Plant.logit.v2.RData"                 # also from Plant-LncPipe, but re-saved to work with cpat.sif- use this one
 CPAT_DIR="${OUTPUT_ROOT}/06_cpat${MODE_SUFFIX}"
 CPAT_OUT="${CPAT_DIR}/${SPEC}_cpat.output"
 
@@ -147,7 +148,7 @@ LNCBOOST_PREDS="${LNCBOOST_DIR}/${SPEC}_predictions.txt"
 
 # 13 LncFinder
 LNCFINDER_MODEL="plant_ss"    # wheat | human | mouse | plant_ss
-LNCFINDER_MODEL_DIR="${BASE}/model"
+LNCFINDER_MODEL_DIR="${MODEL_DIR}"
 LNCFINDER_DIR="${OUTPUT_ROOT}/08_lncFinder${MODE_SUFFIX}"
 LNCFINDER_CSV="${LNCFINDER_DIR}/${SPEC}_lncFinder_results.csv"
 
