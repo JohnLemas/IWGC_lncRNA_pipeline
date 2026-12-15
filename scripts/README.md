@@ -2,31 +2,15 @@
 ### John Lemas
 ### 5-8-2026
 ---
-This directory contains all scripts used to predict and verify lncRNAs in a given species. Scripts can be copied into a species' sub-directory for editing.
-```bash
-# 1. Clone the main repo
-git clone https://github.com/JohnLemas/IWGC_lncRNA_pipeline.git
-
-# 2. Create the base working directory
-mkdir A.thaliana
-
-# 3. Create the pipeline directories
-mkdir A.thaliana/01_inputs A.thaliana/02_scripts A.thaliana/03_outputs
-
-# 4. Copy the basic scritps into the working directory
-cp IWGC_lncRNA_pipeline/scripts/* A.thaliana/02_scripts
-
-# 5. Insert your species prefix identifier into all of the SLURM scripts
-sed -i 's/species/A.thaliana/g' A.thaliana/02_scripts/*sb
-
-# 6. Update the $BASE file path for each script and verify species prefix
-```
+This directory contains all scripts used to predict and verify lncRNAs in a given species. Each script pulls file paths from `config.sh` and runs commands through each of the 17 scripts with support from submit_lib.sh. Individual commands are run through each of the four pipeline stages dictated by the four submit shell scripts. Information about each of the individual scripts is listed in alphabetical order below.
 ---
 ### Contents
 - [Alignment array](#alignment-array)
   - Array `SLURM` job that uses an sra list to align trimmed `fastq` files
 - [BARRNAP](#barrnap)
   - Builds a custom rRNA database from the input genome
+- [Build TPM matrix](#build-tpm-matrix)
+  - Creates a tsv file with expression quantification information from stringtie quantify
 - [CPAT plant](#cpat-plant)
   - Logistic regression Ml tool for lncRNA prediction
 - [DIAMOND](#diamond)
@@ -35,22 +19,24 @@ sed -i 's/species/A.thaliana/g' A.thaliana/02_scripts/*sb
   - template `sbatch` script called by `fastp_wrapper.sh`
   - wrapper script to submit all raw `fastq` files for trimming
 - [FEELnc](#feelnc)
-  - Filter: decision tree ensemble ML tool for lncRNA candidate identification
-  - Classifier: edits gtf entries for predicted lncRNAs to include classifications
+  - Filter: Compares candidate sequences from StringTie to annotated mRNAs, and filters based on exon status and transcript length
+  - Classifier: assigns genomic context to predictions based on proximety to annotated features
+- [Finalize](#finalize)
+  - Builds the final bed-style tsv with classification, tissue type, and expression information for each prediction
+- [Genome generate](#genome-generate)
+  - Indexes the reference genome for STAR read alignment
+  - Designates intron limits for downstream read alignment
 - [Intersect-classify](#intersect-classify)
-  - Final step in the pipeline
-  - Runs R scripts and FEELnc_classify through the rbio_tools and FEELnc images to annotate predictions.
+  - Intersects IDs that pass each ML tool and pulls sequences and locations of supported lncRNA predictions.
 - [lncBoost](#lncboost)
   -  XGBoost model - iterative ML 'gradient boosting' model
 - [lncFinder](#lncfinder)
   - support vector machine (SVM) geometric Ml tool - good for finding patterns in nonlinear data
-  - image, r script, and sbatch script for this step
+  - custom image, re-trained model, r script, and sbatch script for this step
 - [QC](#qc)
   - Runs `FastQC` and `MultiQC` on raw input files, `Fastp` trimmed files, and `SortMeRNA` cleaned files
 - [SortMeRNA](#sortmerna)
   - Filters out rRNA contamination in input raw reads
-- [Genome generate](#genome-generate)
-  - Indexes the reference genome for STAR read alignment
 - [Stringtie](#stringtie)
   - Creates gtf for each fastq file and merges individual gtf files into one *de novo* transcriptome for the species
 - [Track Predictions](#track-predictions)
@@ -58,7 +44,7 @@ sed -i 's/species/A.thaliana/g' A.thaliana/02_scripts/*sb
   - Can be run directly after StringTie on the entire candidate set
 - [TE annotations](#te-annotations)
   - Run EDTA separately
-  - Needed: *TEanno.gff3 and *TEanno.split.gff3 
+  - Needed: *TEanno.gff3 and *TEanno.split.gff3
 ---
 ### Alignment array
 INPUTS
@@ -101,6 +87,8 @@ SLURM NOTES
   - based on 160 sra accessions
 ---
 ### BARRNAP
+This tool is built into the SortMeRNA image and is used to create a species-specific rRNA filter that SortMeRNA uses alongside the default rRNA database. IWGC assemblies do not have plastid or mitochondrial genomes, so these rRNA sequences are more difficult to filter out. \
+*It is typical for these custom databases to capture very little rRNA sequences after filtering with SortMeRNA* \
 INPUTS
 - reference genome assembly
 
@@ -125,6 +113,28 @@ NOTES
 - very fast
   - 8 cpu, 16 G and 30 min for G. max
 ---
+### Build TPM matrix
+*This script uses `def_files/parse_tpm_matrix.R` through the `iwgc_lnc.sif` image* \
+
+INPUTS
+- StringTie quantify results for all input libraries
+
+```bash
+singularity run $IMAGE tpm \
+    -q "$QUANT_DIR" \
+    -c "$CANDIDATES_GTF" \
+    -m "$METADATA" \
+    -o "$OUT_PREFIX"
+```
+
+FLAGS
+- -q
+  -Stringtie quantify directory for sample
+- -c
+  - full lncRNA candidates file from StringTie 
+- -m
+  - metadata file (with tissue type column if applicable)
+---
 ### CPAT plant
 Model: Logistic regression
 - maps features to a sigmoid curve to output a probability between 0 and 1
@@ -143,10 +153,6 @@ COMMAND:
 ```bash
 singularity exec $IMAGE cpat.py -x $HEX -d $LOGIT -g $SEQS -o $OUT_ALL
 ```
-
-FLAGS:
-plain and simple. figure it out.
-
 SLURM NOTES:
 - 32 G
 - 16 cpus-per-task
@@ -155,17 +161,15 @@ SLURM NOTES:
 ### DIAMOND
 Double checks that any candidate transcripts do not match any known protein coding transcripts. See main `README.md` for database set-up.
 
-Database path on hpcc: \
-`/mnt/scratch/lemasjoh/BASF/uniprot_db/uniprot_out.dmnd`
-
 INPUTS
-1. candidate fasta sequences
+1. FEELnc filter outputs (default mode)
 2. output file path
 3. database path
 
 COMMAND
 ```bash
-diamond blastx --threads $SLURM_CPUS_PER_TASK -d $DB \
+singularity exec -B "$BIND_DIR" "$IMG" \
+  diamond blastx --threads $SLURM_CPUS_PER_TASK -d $DB \
 	-q $INPUT -o $OUTPUT --outfmt 6 --sensitive \
 	--max-target-seqs 1 --evalue 1e-5
 ```
@@ -188,9 +192,11 @@ SLURM NOTES
 - 32 cpus-per-task
 - 64 G
 - 2 hours for soy (works surprisingly fast- like, minutes)
+
+*Additional databases may improve homology searches.*
 ---
 ### fastp
-Cleans up raw `fastq` files from `prefetch_array.sb`. Trimmed reads are placed in the `species/03_outputs/01_fastp` directory. Double check that the array field in the SLURM parameters correctly reflects the number of accessions, and that the file paths for the species in question are correct.
+Cleans up raw `fastq` files. Trimmed reads are placed in the `species/03_outputs/01_fastp` directory. Double check that the array field in the SLURM parameters correctly reflects the number of accessions, and that the file paths for the species in question are correct. Also, make sure that the original file name is column one of the metadata file, and that the new descriptive names are in column two. Descriptive names will be carried from here through the pipeline.
 
 INPUTS
 - Raw `fastq` files from `prefetch_array.sb`
@@ -199,46 +205,51 @@ INPUTS
 
 COMMAND
 ```bash
-sbatch fastp.sb
+singularity exec -B "$BIND_DIR" "$IMG" fastp \
+      -i "${IN_DIR}/${OLD_ID}_1.fastq.gz" \
+      -I "${IN_DIR}/${OLD_ID}_2.fastq.gz" \
+      -o "${OUT_DIR}/${NEW_ID}_1_trim.fastq.gz" \
+      -O "${OUT_DIR}/${NEW_ID}_2_trim.fastq.gz" \
+      --detect_adapter_for_pe \
+      --thread 8 -x -g \
+      --html "${OUT_DIR}/${NEW_ID}_fastp.html" \
+      --json "${OUT_DIR}/${NEW_ID}_fastp.json"
 ```
 FLAGS
 
 NOTES
-Updated the original wrapper and template scripts to use an array instead. Easier on SLURM to organize the 25 jobs on its own without me submitting all of them at once. This script identified paired-end or singl end reads and selects fastp parameters accordingly. Works well when pulling lots of random SRA accessions from NCBI without having to filter for paired-end reads. This will be overkill in future runs where I am more selective of input data.
+This script was heavily adapted to handle messy SRA data in five separate species. A simpler version of the script will come with knowledge of the input library method. However, in its current orientation it should handle most standard `fastq` file names.
 
 ---
 ### FEELnc
-Model: Decision tree ensemble
+`codpot.py` model: Decision tree ensemble
 - builds hundreds of decision trees. each tree looks at a random subset of data and votes on whether a transcript is coding or noncoding
 - the final result is the majority vote of all trees
+- does so by either using a known set of lncRNAs or through `shuffle` mode where CDS sequences are shuffled to create a mock noncoding training set that reflects the species in question. 
+
+*This pipeline only uses FEELnc filter and classify and does not employ this model for lncRNA prediction.*
 
 INPUTS:
-1. Image path (if using image)
-2. Input gtf file: novel transcript gtfs from alignment/stringtie
-3. reference annotation file
+1. Image
+2. Input gtf file of full set of lncRNA candidates
+3. reference mRNA-only annotation file
 4. output file designation
 5. gitcloned FEELnc directory
 
 COMMAND:
 ```bash
-singularity exec -B /mnt/scratch/lemasjoh $IMAGE \
-    env PERL5LIB="${FEELNC_DIR}/lib" \
-    perl ${FEELNC_DIR}/scripts/FEELnc_filter.pl \
-    -i $INPUT_GTF \
-    -a $REF_ANN \
-    --monoex=-1 -s 200 -p 20 > $OUTPUT_GTF
+singularity exec -B "$BIND_DIR" "$IMAGE" \
+        env LC_ALL=C PERL5LIB="${FEELNC_DIR}/lib" \
+        perl ${FEELNC_DIR}/scripts/FEELnc_filter.pl \
+        -i "$in" \
+        -a "$REF_ANN" \
+        --monoex="$monoex" -s 200 -p 20 > "${out}.partial"
 ```
 FLAGS:
-- B
-  - bind the working directory into the singularity environment; avoids file not found errors
 - env
   - makes sure to call the correct perl library; essential for hpcc
-- perl
-  - the perl script from the gitcloned repo
-- monoex=-1
-  - monoexonic transcripts are usually noise in rnaseq data. most pipelines just throw them away
-  - -1 means keep any monoexonic transcripts that are antisense to an mRNA
-  - monoexonic antisense transcripts are much more likely to be a real noncoding transcript than a random monoexonic transcript out in intergenic space
+- monoex="$monoex"
+  - this setting is operated through the fourth column of the metadata file. If libraries are stranded FEELnc filter keeps antisense monoexonic transcripts. Intergenic monoexonic transcripts are filtered out.
 - s 200
   - sets a transcripts size threashold to 200; a common value in lncRNA papers
 - p 20
@@ -248,12 +259,127 @@ SLURM NOTES
 - 64 G memory
 - 20 cpus-per-task
 - 4 hours for the 98,984 soy candidates
+
+NOTES \
+This step serves to cut the initial set of candidate sequences, and uses updated logic to detect strand-orientation from the metadata file (if recorded- see main RERADME). FEELnc sequences are fed into CPAT and lncBoost before final filtering with lncFinder and the retrained model that supports secondary structure mode.
+
+---
+### Finalize
+This script takes in the final list of stringtie IDs that passed all filters and models, selects the longest isoform, and integrates metadata and TE annotations.
+
+Inputs:
+- final list of stringtie IDs
+
+COMMANDS:
+```bash
+# gtf_subset IDLIST GTF -> GTF lines whose transcript_id is in IDLIST (exact, case-insensitive like 16)
+gtf_subset() {
+    awk -F'\t' "$AWK_FUNCS"' NR==FNR{keep[tolower($1)]=1; next} /^#/{next} (tolower(attr("transcript_id")) in keep)' "$1" "$2"
+}
+# Pull all isoforms
+gtf_subset "${FINAL_WORK}/${SPEC}_final_ids.txt" "$CANDIDATES_GTF" > "$FINAL_ALL_GTF"
+singularity exec -B "$BIND_DIR" "$SEQKIT_IMG" \
+  seqkit grep -i -f "${FINAL_WORK}/${SPEC}_final_ids.txt" "$CANDIDATES_FASTA" \
+  > "$FINAL_ALL_FASTA"
+
+# shell scripting to collapses isoforms to longest candidate per loci
+# Build the table
+{
+    printf 'Transcript_ID\tLocus\tLength\tN_passing_isoforms\tRepresentative\n'
+    awk -F'\t' -v OFS='\t' "$AWK_FUNCS"'
+        $3=="transcript" || $3=="exon" {
+            tid = attr("transcript_id"); if (tid == "") next
+            if ($3 == "transcript") {
+                gid = attr("gene_id"); if (gid == "") { gid = tid; sub(/\.[0-9]+$/, "", gid) }
+                gene[tid] = gid
+            } else {
+                len[tid] += $5 - $4 + 1
+            }
+        }
+        END {
+            for (t in gene) {
+                g = gene[t]; n[g]++
+                if (!(g in best) || len[t] > len[best[g]] || (len[t] == len[best[g]] && t < best[g])) best[g] = t
+            }
+            for (t in gene) { g = gene[t]; print t, g, len[t] + 0, n[g], (best[g] == t ? 1 : 0) }
+        }' "$FINAL_ALL_GTF" | sort -t $'\t' -k2,2V -k1,1V
+} > "$FINAL_ISOFORM_TABLE"
+
+# Pull collapsed isoform using IDs
+awk -F'\t' 'NR>1 && $5==1 {print $1}' "$FINAL_ISOFORM_TABLE" > "${FINAL_WORK}/${SPEC}_collapsed_ids.txt"
+N_LOCI=$(wc -l < "${FINAL_WORK}/${SPEC}_collapsed_ids.txt")
+
+gtf_subset "${FINAL_WORK}/${SPEC}_collapsed_ids.txt" "$FINAL_ALL_GTF" > "$FINAL_COL_GTF"
+singularity exec -B "$BIND_DIR" "$SEQKIT_IMG" \
+  seqkit grep -i -f "${FINAL_WORK}/${SPEC}_collapsed_ids.txt" "$FINAL_ALL_FASTA" \
+  > "$FINAL_COL_FASTA"
+
+# Run FEELnc classify on final outputs
+singularity exec \
+  --env PERL5LIB="${FEELNC_HOME}/lib" \
+  "$FEELNC_SIF" \
+  perl "${FEELNC_HOME}/scripts/FEELnc_classifier.pl" \
+    -i "$LNC_GTF" \
+    -a "$REF_ANN" \
+    -w 10000 \
+    -m 100000 \
+    -v 1 > "${FINAL_WORK}/${SPEC}_lncRNA_classes.txt"
+
+# Intersect TE annotations via iwgc_lnc container
+singularity run "$IWGC_IMG" intersect_te -g "$TE_GFF3" -t "$LNC_GTF" -o "$FINAL_WORK"
+
+# Build the final annotation file using the iwgc_lnc container
+singularity run "$IWGC_IMG" finalize -d "$FINAL_WORK" -o "$TEMP_TSV" --expr_out "$TEMP_EXPR" -p "$SPEC" \
+    -t "$TRACKING_SUMMARY" -m "$METADATA" --tpm_matrix "$TPM_MATRIX" --tpm_summary "$TPM_SUMMARY" \
+    --min_stranded_samples "$MIN_STRANDED_SAMPLES"
+```
+FLAGS (FEELnc classify)
+- -i
+  - final lncRNA output gtf file
+- -a
+  - reference mRNA annotation file
+- -w
+  - the size, in nucleotides, of the window around each lncRNA that is searched for partner transcripts.
+- -m
+  - the maximal window size during the "expansion process" (the window grows from -w up to this cap when no partner is found).
+- -v
+  - increase verbosity
+NOTES \
+Several of these steps employ various R scripts that are built into the iwgc_lnc container. This was done to increase protability and repeatability of this pipeline. The original R scripts are included in `def_files` for the users reference. 
+---
+### Genome generate
+INPUTS
+- Reference genome
+  - `species/01_inputs/species.chromosomes.fa`
+- Reference annotation 
+  - `species/01_inputs/species_mRNA.gtf
+- Index directory path
+
+COMMAND
+```bash
+STAR \
+     --runMode genomeGenerate \
+     --runThreadN $SLURM_CPUS_PER_TASK \
+     --genomeDir $INDEX \
+     --genomeFastaFiles $GENOME \
+     --sjdbGTFfile $ANNO \
+     --sjdbGTFtagExonParentTranscript Parent \
+     --sjdbOverhang 99 \
+     --genomeSAindexNbases 13
+```
+FLAGS
+- -runMode genomeGenerate
+- -sjdbGTFtagExonParentTranscript Parent
+- -sjdbOverhang 99
+- -genomeSAindexNbases 13
+NOTES
+
 ---
 ### Intersect-classify
 Multiple steps for this script:
 1. Intersect IDs
   - Intersects predicted lncRNA IDs from the four tools
-  - Calls `intersect_ids.r` in the `rbio_tools` image
+  - Calls `intersect_ids.r` in the `iwgc_lnc` image
 2. Pull seqs and gtf
   - Outputs final predicted lncRNAs in `fasta` and `gtf` format
 3. Classify lncRNA predictions
@@ -262,12 +388,6 @@ Multiple steps for this script:
 4. Intersect TEs
   - Intersects predictions with annotated TEs
   - Calls `intersect_lncRNA_TE.r` in the `rbio_tools` image
-5. Finalize annotation
-  - Builds the tsv file with classifications and TE information
-    - Calls `build_final_annotation.r` in the `rbio_tools` image
-6. Add tissue type information
-  - Adds tissue specificity column to annotation file
-  - Calls `add_tissue_annotation.r` in the `rbio_tools` image
 
 INPUTS \
 Designed to accept at least two outputs from any of the four tools. Fewer pipeline tools from the entire ensemble can be run if desired, or if a tool/model is not working. 
@@ -278,10 +398,8 @@ Designed to accept at least two outputs from any of the four tools. Fewer pipeli
 - `lncBoost` output in `tsv` format
 - `lncFinder` output in `csv` format
 - `DIAMOND` output in `tsv` format
-- output file prefix
-  - default is `concensus`
 - TE annotations
-- Tracking summary from `track_preds.sb`
+- Tissue tracking summary from `track_preds.sb`
 
 
 COMMAND
@@ -298,7 +416,6 @@ FLAGS
 
 NOTES
 4 G mem, 1 hour, 4 threads
-
 ---
 ### lncBoost
 Model: XGBoost
@@ -483,36 +600,12 @@ NOTES
 - This is the longest step in the pipeline next to `lncFinder`
 - rRNA contamination is the biggest hurdle we have to navigate with lncRNA prediction
 - The combination of barrnap and sortmeRNA should handle most of the rRNA filtering, but downstream predictions should be scrutinized accordingly
-### Genome generate
-INPUTS
-- Reference genome
-  - `species/01_inputs/species.chromosomes.fa`
-- Reference annotation 
-  - `species/01_inputs/species_mRNA.gtf
-- Index directory path
-
-COMMAND
-```bash
-STAR \
-     --runMode genomeGenerate \
-     --runThreadN $SLURM_CPUS_PER_TASK \
-     --genomeDir $INDEX \
-     --genomeFastaFiles $GENOME \
-     --sjdbGTFfile $ANNO \
-     --sjdbGTFtagExonParentTranscript Parent \
-     --sjdbOverhang 99 \
-     --genomeSAindexNbases 13
-```
-FLAGS
-- -runMode genomeGenerate
-- -sjdbGTFtagExonParentTranscript Parent
-- -sjdbOverhang 99
-- -genomeSAindexNbases 13
-NOTES
-
 ---
+
 ### Stringtie
-stringtie transcriptome assembly and lncRNA candidate discovery
+1. Stringtie transcriptome assembly
+2. raw candidate discovery
+3. transcript quantification
 
 1. `stringtie_assemble.sb` \
 INPUTS
@@ -541,6 +634,7 @@ FLAGS
   - Minimum junction coverage (higher = fewer false positives)
 - -o
   - output file
+
 2. `stringtie_merge.sb` \
 INPUTS
 - species metadata file
@@ -556,10 +650,26 @@ stringtie --merge -G $REF_GTF -m 200 -o $OUT_GTF ${gtf_filePath[*]}
 grep 'transcript_id "MSTRG' $OUT_GTF > $CAN_GTF
 gffread -w $SEQ_OUT -g $GENOME $CAN_GTF
 ```
+
+3. `stringtie_quantify.sb` \
+INPUTS
+- BAM file
+- merged gtf file
+- strand specific flag from metadata file
+```bash
+singularity exec -B "$BIND_DIR" "$IMG" \
+  stringtie \
+    ${BAM_DIR}/${ID}_Aligned.sortedByCoord.out.bam \
+    -e -B \
+    -G $MERGED_GTF \
+    ${STRAND_FLAG} \
+    -p $SLURM_CPUS_PER_TASK \
+    -o ${OUT_DIR}/${ID}_quant.gtf"
+```
 NOTES
 - assembly runs as an array job using the metadata to build the array
 - merge combines *de novo* transcriptome assembly and candidate feature extraction
-- outputs candidate lncRNA files used for all prediction tools
+- quantify counts TPM for all raw stringtie candidates which is used to create an expression atlas alongside the tissue-type metadata. *TPM is also an effective method for filtering out potential false positives*
 ---
 ### TE annotations
 Transposable element annotations from Extensive Denovo TE Annotator (EDTA 1.9.6) are used in this pipeline. The two files used are:
