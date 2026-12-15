@@ -41,7 +41,7 @@ BIND_DIR="${BASE}"
 # ---- 3. Input files (live in BASE/SPEC/01_inputs/) -------------------------
 GENOME="${INPUT_ROOT}/${SPEC}.chromosomes.fa"   # Just the chromosome contigs- no unplaced sequences or mito/plastid assemblies
 REF_ANN="${INPUT_ROOT}/${SPEC}_mRNA.gtf"      # this has to be a gtf file. convert using gffread -T
-TE_GFF3="${INPUT_ROOT}/${SPEC}_TEa.gff3"   # Direct output from EDTA- rename for convenience
+TE_GFF3="${INPUT_ROOT}/${SPEC}_TE.gff3"   # Direct output from EDTA- rename for convenience
 METADATA="${INPUT_ROOT}/${SPEC}_metadata.txt" # TAB-delimited. Sequencing ID in column 1. a label designating tissue type and replicate number should be in column 2 (ie sdl_rt_2 or exp_lvs_1)
 RAW_FASTQ="${INPUT_ROOT}/raw_fastq"           # Directory containing raw FASTQ files
 # Genome that barrnap scans for rRNA genes (step 02). Point this at the full NCBI datasets assembly
@@ -147,6 +147,8 @@ LNCBOOST_FEATURES="${LNCBOOST_DIR}/${SPEC}_features.csv"
 LNCBOOST_PREDS="${LNCBOOST_DIR}/${SPEC}_predictions.txt"
 
 # 13 LncFinder
+# Plant SS is the retrained lncFinder model for plants that includes secondary structure.
+# In monocot speices, the wheat model and plant_ss model give similar results. In dicot species, the plant_ss model is more reliable.
 LNCFINDER_MODEL="plant_ss"    # wheat | human | mouse | plant_ss
 LNCFINDER_MODEL_DIR="${MODEL_DIR}"
 LNCFINDER_DIR="${OUTPUT_ROOT}/08_lncFinder${MODE_SUFFIX}"
