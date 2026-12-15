@@ -1,12 +1,14 @@
-# IWGC lncRNA Prediction
+# IWGC 2.0 lncRNA Prediction
 ## Expanding annotations for non-model plants
 ### John Lemas
 ### 5-6-2025
 ---
 ## Citation
- This pipeline was originally developed by Xue-Chan Tian *et al*: \
+ Much of this pipeline was originally developed by Xue-Chan Tian *et al*: \
  Original publication: [DOI](https://doi.org/10.1093/hr/uhae041) \
- Author GitHub: [Plant-LncPipe-v2](https://github.com/xuechantian/Plant-LncRNA-pipeline-v2/tree/master)
+ Author GitHub:
+- [Plant-LncPipe-v2](https://github.com/xuechantian/Plant-LncRNA-pipeline-v2)
+- [LncRNA-retraining](https://github.com/xuechantian/LncRNA-retraining)
  
 ---
 ### Table of contents
@@ -18,143 +20,279 @@
 
 ---
 ## General overview
-1. Obtain 'truth' dataset from [PLncDB](https://www.tobaccodb.org/plncdb/) for a given speices
-2. Generate a `PMID` list associated with RNA-seq projects under the 'species' tab in PLncDB
-3. Use `EDirect` and `SRA-Toolkit` to get raw data from each of these projects
-4. Download a reference genome and annotation file
-5. Trim raw `fastq` files and align trimmed reads to the reference genome
-6. Assemble a reference-guided *de novo* transcriptome using `StringTie`
-7. Obtain candidate lncRNAs using `grep` and `gffread`
-8. Run these candidates through `FEELnc`, `lncBoost`, `lncFinder`, `cpat`, and `DIAMOND`
-9. Intersect IDs that passed every tool to obtain high-confidence lncRNAs
-10. Use sequence alignment to compare high-confidence *ab initio* candidates to 'truth' dataset
+0. Gather input read libraries, a reference genome and assembly, and a metadata file
+  - If using SRA, see [lncRNA_MetDev](https://github.com/JohnLemas/lncRNA_MetDev)
+1. Raw data to alignment
+  - Trim raw input reads for alignment
+  - Prep the reference genome assembly and pull mRNA annotations
+  - Filter out potential rRNA reads
+  - Align using STAR
+2. Stringtie
+  - Assemble sample-specific gtf files from input BAM files
+  - Quantify expression per sample
+  - Merge assemblies into a master reference-guided *de novo* transcriptome
+  - Track sample tissue type (or treatment if applicable) for downstream annotation
+3. Model prediction
+  - Filter raw candidate set from StringTie using FEELnc filter
+  - Run filtered candidate set through CPAT, lncBooost, and DIAMOND
+  - Finalize candidate set with lncFinder
+4. Finalize
+  - Pulls sequences and locations of final predictions using IDs that survived filters and models
+  - Incorporates quantification information for each prediction
+  - Add tissue-type annotations 
+  - Uses FEELnc classify to assign potentially relavent genomic annotations to predictions
+  - Adds note about support for any monoexonic transcripts
  ---
 ## Working Directory
 - def_files
   - definition files to create necessary images for each tool
+  - R scripts that were incorporated into the `iwgc_lnc` image
+  - README outlining sources for each of the public tools used in the pipeline
 - scripts
-  - sbatch script templates for hpcc
-  - custom `R` and `python` scripts
+  - `config.sh` source script that defines the project root directory as well as input and output files
+  - one submit shell script for each of the four pipeline phases
+  - 'submit_lib.sh' support shell commands for the individual submit scripts
+  - the main sbatch script templates called by the submit shell scripts
+- model
+  - `.rds` and `RData` model files for `lncFinder` and `CPAT`
+  - These model were reconfigured from [LncRNA-retraining](https://github.com/xuechantian/LncRNA-retraining) and [Plant-LncPipe-v2](https://github.com/xuechantian/Plant-LncRNA-pipeline-v2) for use in this pipeline
+- databases
+  - uniprot_db
+  - sortmerna_db
 - species
   - 01_inputs
-    - PMID metadata
-    - list of sra IDs saved as `species_sra_IDs.txt`
-    - reference genome (`species.chromosomes.fa`) and annotation (`species_mRNA.gtf`)
+    - Sample metadata
+    - reference genome and annotation
+    - TE annotations
+    - `raw_fastq` directory with input libraries
   - 02_scripts
-    - scripts copied from parent script directory (see `scripts/README.md`)
+    - edited `config.sh` file
+    - `*sb` and `*sh` scripts copied from parent script directory
   - 03_outputs
-    - pipeline output directories
-- truth_data
-  - lncRNA datasets gathered from [PLncDB](https://www.tobaccodb.org/plncdb/)
-  - species directories
-    - individual database lncRNA `fasta` and `gff3` files
-    - full concatonated lncRNA files
-    - condensed lncRNA `fasta` files (see `scripts/README.md` `cd-hit` step)
+    - all pipeline output directories
  ---
 ## Gathering inputs
-- Navigate to [PLncDB](https://www.tobaccodb.org/plncdb/)
-- Gather PMID information from the RNA-Seq table for a given species
-  - Use EDirect to gather SRA accession numbers from PMIDs; save as list `species_sra_IDs.txt`
-- Gather truth sequences from the downloads>species page on PLncDB
-  - Download the lncRNA fasta files and gff3 files
-- Create working directory
-  - Clone this repository. Clone [Plant-lncPipe](https://github.com/xuechantian/Plant-LncRNA-pipeline-v2) and [FEELnc](https://github.com/tderrien/feelnc) into the `scripts` directory.
-  - Run `scripts/build_images.sb` array job to build each necessary image
-  - Create the working directory for the species
-    - `mkdir 01_inputs 02_scripts 03_outputs`
-  - Copy scripts into `species/02_scripts` and run the `sed`  command (see `scripts/README.md`)
+- IWGC reference genome assembly and annotation file
+- strand-specific rRNA depleted input fastq libraries
+- Necessary custom or public images
+  - Build custom containers using def files
+  - pull public images using `def_files/README.sh`
+- Create the working directory for the species
+  - `mkdir species && cd species 
+  - `mkdir 01_inputs 02_scripts 03_outputs logs`
+  - Copy `*sh` and `*sb` scripts into `species/02_scripts` and fill in `config.sh`
 ---
 ## Set up
+### Curate the metadata file
+**This may be the most important step to the entire prediction pipeline.** \
+lncRNAs are highly context specific, so the more metadata that is obtainable the better. Spend adequate time on this step to ensure that downstream predictions are accurate and consistent.
+ 
+ This file needs to be organized as follows:
+- Column 1:
+  - Raw library sample name (base name only; no paired end designation or file extension)
+- Column 2:
+  - Unique library ID that is more biologically informative
+  - Example (join using an underscore)
+    - Tissue abbreviation (lf for leaf, sd for seed, flw for flower, etcetera)
+    - Any treatment condition (ctl for control, nacl for salt, hot for high temperature, etcetera)
+    - replicate number
+    - lf_nacl_24hat_2
+  - These names are incorporated into the final outputs allowing for quick reference to prediction biological context, so inlcude as much information as possible
+- Column 3:
+  - Expanded tissue type, used to track original tissue specificity for each prediction
+  - 'Leaf', 'Flower', 'Seedling', etcetera
+- Column 4:
+  - Input library strandedness
+  - R-stranded, F-stranded, or unstranded
+  - Used to evaluate support for any monoexonic prediction
+  - If the status of the input library is unknown, leave this feild blank until after phase 1, then use the output BAM files to measure strandedness (see below)
+---
 ### Prepare the reference genome assembly
-The NCBI tool `datasets-cli` is an easy way to download a reference genome via command line; however the assembly usually contains messy fasta headers and gff files. The following steps can be used to obtain the latest reference assembly for a species and clean it for use in this pipeline.
+This step ensures that the reference genome and annotation are consistent and that specific features of interest to this pipeline are pulled from the genome consistently and correctly.
 
-```bash
-# Create an environment with datasets-cli
-ml purge
-ml load Miniforge3
-conda create -n datasets -c conda-forge ncbi-datasets-cli
-conda activate datasets
+1. Gather the weed genome of interest from the IWGC 2.0 project
+2. Edit and run `prep_reference.sb` to reflect your species
 
-# General datasets command
-datasets download genome taxon "[Scientific Name]" --reference --include genome,gff3
-unzip ncbi_dataset.zip # This will result in a directory, an md5sum file, and a README.md file
-```
-
-The script `ncbi_datasets_cleanup.py` pulls full chromosomes from the genome, filters the gff file, renames chromosome entries for both files so that they match, then outputs the two required downstream files: `species.chromosomes.fa` & `species_mRNA.gtf`.
-
-```bash
-# Clean up the raw download
-cd ncbi_dataset/ # move into the unzipped directory
-python3 /path/to/ncbi_datasets_cleanup.py [species] # run the cleanup script with the chosen species designation as the first argument
-```
-
-Move the new `chromosomes.fa` and `_mRNA.gtf` files into the `species/01_inputs` directory for indexing, and remove the ncbi_dataset directory, README file, and md5sum file from the datasets download. Optional: keep the compressed datasets download for later reference.
 
 ### Create the UniProt database for DIAMOND:
 ```bash
 # Download the latest UniProt database release
+# Start from the project base
+source 02_scripts/config.sh
+cd databases
+mkdir uniprot_db && cd uniprot_db
 wget https://ftp.uniprot.org/pub/databases/uniprot/current_release/knowledgebase/complete/uniprot_sprot.fasta.gz
 
 # Expand the file
 gunzip uniprot_sprot.fasta.gz
 
 # Use DIAMOND to make the reference database
-ml purge
-ml load DIAMOND
-diamond makedb --in uniprot_sprot.fasta -d uniprot_out
+singularity exec -B ${BIND_DIR} ${DIAMOND_SIF} diamond makedb --in uniprot_sprot.fasta -d ${DIAMOND_DB}
 ```
 ---
-## Preparing the truth datasets
-Truth datasets are individually packaged from each respective source (ie NCBI, PLncBD, EVlncRNA, RNAcentral, etcetera). The goal of this step is to concatonate all of these input datasets into one master set, and condense this set using `CD-HIT` to filter out any lncRNAs that are present in more than one dataset. 
-
+### Create the SortMeRNA database
 ```bash
-# Combine all fasta and gff files into one master set
-cat IWGC_lncRNA_pipeline/truth_data/species/*.fa >> IWGC_lncRNA_pipeline/truth_data/species/species_PLncDB_lncRNA.fa
-
-# Run the script to condense the master set
-sbatch IWGC_lncRNA_pipeline/species/02_scripts/cd-hit.sb
-
+# Grab the default SMR database
+cd databases/sortmerna_db
+wget https://github.com/sortmerna/sortmerna/releases/download/v4.3.7/smr_v4.3_default_db.fasta.gz
+gunzip smr_v4.3_default_db.fasta.gz
 ```
-
-This master set should be exhaustive of the known experimentally validated and high confidence predicted lncRNAs already published.
-
----
 ## Running the pipeline
-**Detailed notes on running each step can be found in `scripts/README.md`**
+**Detailed notes on each step can be found in `scripts/README.md`**
 
 Once all the inputs have been gathered and the species working directory is created, the order of operations is as follows:
 
-### Steps 1 - 7: Preparing model inputs
-1. `star_genomegenerate.sb`
-2. `prefetch_array.sb`
-3. `fastp.sb`
-4. `alignment_array.sb`
-5. `bam_indexing.sb`
-6. `stringtie_assemble.sb`
+### Phase 1: Raw to alignment
+```bash
+cd species/02_scripts
 
-### Step 7: Merging assemblies and gathering candidates
+# Ensure all inputs are present
+bash submit_1_raw_to_alignment.sh --dry-run
 
-7. `stringtie_merge.sb`
+# Run the first set of phase 1 then rerun to continue through as outputs are generated
+bash submit_1_raw_to_alignment.sh
+```
+1. First submit
+  - `QC.sb` (raw read libraries)
+  - `fastp.sb`
+  - `barrnap.sb`
+2. Second submit
+  - `QC.sb` (trimmed read libraries)
+  - `sortmerna.sb` (**long step**)
+3. Third submit
+  - `QC.sb` (clean read libraries)
+  - `alignment_array.sb`
 
-Once the merge step is complete, the output `gtf` file contains all of the aligned sequence locations and any information about an overlapping mRNA in that region. This script parses out transcripts that did not overlap with mRNA locations in the master output gtf file and outputs `candidates.gtf` and `candidates.fasta`. These unfiltered candidate locations, sequences, and stringtie transcript IDs are used in all of the following *ab initio* prediction models.
+### Optional step to include supported antisense monoexonic transcripts
+**If the strand-specificity of the input libraries is known this step can be skipped.** \
+ FEELnc filter uses stranded library metadata to include NAT transcripts that overlap annotated mRNAs. **Without stranded libraries these predictions are not based in evidence.** The default run filters out all unstranded monoexonic alignments. If the library prep method (R-stranded, F-stranded, unstranded) is unknown it should be measured using the output BAM files from the final step of phase 1. If there is any doubt about the status of the input libraries they should be measured here, and associated metadata should be incorporated into the `species/01_inputs/species_metadata.txt` file. 
 
-### Steps 8 - 12: Running the models
-*Note that each of the models can run simultaneously*
+Dependencies:
+- RSeQC
+- ucsc-gtftogenepred 
+- ucsc-genepredtobed
+- ucsc-gff3togenepred
 
-8. `FEELnc_filter.sb`
-9. `cpat.sb`
-10. `lncFinder.sb`
-11. `lncBoost.sb`
-12. `DIAMOND.sb`
+```bash
+# Source the config file from the project root
+source species/02_scripts/config.sh
 
-### Step 13: Intersect predictions and classify high-confidence lncRNAs
+# 1. Install via conda
+conda install -c bioconda ucsc-gtftogenepred ucsc-genepredtobed ucsc-gff3togenepred rseqc
+# Create a working directory
+mkdir species/01_inputs/measure_strand && cd species/01_inputs/measure_strand
 
-13. `intersect_classify.sb`
+# 2. Prepare the reference annotation (Use the original BRAKER4 annotation, not species_mRNA.gtf)
+# For gff3:
+gff3ToGenePred ../annotation.gff3 annotation.genePred
+genePredToBed annotation.genePred annotation.bed12
+# For gtf:
+gtfToGenePred -genePredExt annotation.gtf annotation.genePred
+genePredToBed annotation.genePred annotation.bed12
 
-This step merges output from all ML tools producing a `.txt` file with `StringTie` gene IDs for candidates that passed all filters and a table of concensus information. It then uses `FEELnc_classify.pl` to classify each predicted lncRNA. `intersect_classify.sb` eliminates the need for multiple R based images and handles all of the data parsing and file generation in one ~5 minute step using `intersect_ids.R` and `classifications.R`. 
+# 3. Measure stranded library orientation
+infer_experiment.py -r annotation.bed12 -i ${STAR_DIR}/sample_Aligned.sortedByCoord.out.bam -s 200000
+```
 
-### Step 14: Compare pipeline results to truth dataset
+Results:
+- Single-end libraries:
+  - ~50/50 → unstranded
+  - Mostly ++,-- → forward stranded (reads match the gene's strand; featureCounts -s 1, HTSeq yes)
+  - Mostly +-,-+ → reverse stranded (dUTP/Illumina TruSeq stranded; featureCounts -s 2, HTSeq reverse)
+- Paired-end libraries
+  - ~50/50 → unstranded
+  - Mostly 1++,1--,2+-,2-+ → forward stranded
+  - Mostly 1+-,1-+,2++,2-- → reverse stranded
 
-14. `minimap2.sb`
+After measuring, place the respective label into the fourth column of the metadata file (R-stranded, F-stranded, unstranded). You will only need to measure a few samples from each sequencing run. If you are using public data it is *strongly encouraged* to measure library strandedness as reported public metadata is often uneven, missing, or wrong. Three replicates per bioproject accession should suffice to determine the chosen library prep method for the input sequences.
 
+### Phase 2: StringTie
+```bash
+cd species/02_scripts
+
+# Check that previous outputs are present
+bash submit_2_stringtie.sh --dry-run
+
+# Run through each step
+bash submit_2_stringtie.sh
+```
+1. First submit
+  - `stringtie_assemble.sb`
+2. Second submit
+  - `stringtie_merge.sb`
+3. Thrid submit
+  - `stringtie_quantify.sb`
+  - `build_tpm_matrix.sb`
+4. Fourth submit
+  - `track_preds.sb`
+
+
+Once the merge step is complete, the output `gtf` file contains all of the aligned sequence locations and any information about an overlapping mRNA in that region. `stringtie_merge.sb` combines all of the individual assembled transcriptomes into one master transcriptome, renames all of the StringTie IDs in order, and uses SeqKit to pull the full unfiltered reference candidate files out of the master set. `species_candidates.gtf` and `species_candidates.fasta` contain location and sequence information for all of the novel isoforms that did not overlap a feature in the mRNA annotation file.
+
+### Phase 3: Filter and Model Predictions
+**The two final phases can be run in two separate modes, default and all** \
+**Default mode:** \
+Stringtie candidates are filtered through FEELnc, run through Diamond, CPAT, and lncBoost, then run through lncFinder last. lncFinder folds each input candidate sequence, so the default mode significantly cuts compute time. \
+**MODEL_MODE=all** \
+In default mode, each model does not see every stringtie candidate sequence. If the user is interested in comparing each of the three models against each other, against the BRAKER4 lncRNA predictions (from FEELnc codpot), or any other benchmarking set, phases 3 and 4 should be run through `MODEL_MODE=all`. This setting runs the raw stringtie candidates concurrently through all filtering and prediction tools, then intersects the results and keeps only those candidates that pass all five (the filter, three ML models, and homology search). This run mode also outputs lists of stringtie IDs that pass each of the individual filters for the users reference. \
+**If the user is interested in comparing results from both modes, the last two phases of the pipeline can be submitted in both modes concurrently as the outputs are saved in separate directories so that files do not get overwritten.** \
+*Note that the final predictions from both modes are conserved, but the default mode significantly reduces compute time*
+```bash
+# DEFAULT MODE
+cd species/02_scripts
+
+# Check that previous outputs are present
+bash submit_3_model_predictions.sh --dry-run
+
+# Run through each step
+bash submit_3_model_predictions.sh
+
+# MODEL_MODE=all
+cd species/02_scripts
+
+# Check that previous outputs are present
+MODEL_MODE=all bash submit_3_model_predictions.sh --dry-run
+
+# Run through each step
+MODEL_MODE=all bash submit_3_model_predictions.sh
+```
+1. First submit 
+  - `FEELnc_filter.sb`
+2. Second submit
+  - `cpat.sb`
+  - `lncBoost.sb`
+  - `DIAMOND.sb`
+3. Third submit
+  - `lncFinder.sb`
+
+**NOTE**:`FEELnc_filter.sb` trims the raw StringTie candidates based on exon status and transcript length. This step requires stranded metadata in column four of the `species_metadata.txt` file. *If that step was skipped all input read libraries will be assumed to be unstranded* and `FEELnc_filter.sb` will remove all monoexonic transcripts.  
+
+### Phase 4: Finalized lncRNA predictions
+```bash
+# DEFAULT MODE
+cd species/02_scripts
+
+# Check that previous outputs are present
+bash submit_4_final_outputs.sh --dry-run
+
+# Run through each step
+bash submit_4_final_outputs.sh
+
+# MODEL_MODE=all
+cd species/02_scripts
+
+# Check that previous outputs are present
+MODEL_MODE=all bash submit_4_final_outputs.sh --dry-run
+
+# Run through each step
+MODEL_MODE=all bash submit_4_final_outputs.sh
+```
+1. First submit
+  - `intersect_classify.sb`
+2. Second submit
+  - `finalize.sb`
+
+The first submit outputs `fasta` and `gtf` files for all predicted isoforms and for collapsed isoform predictions (longest transcript). The second submit finalizes the classifications and builds tsv files with relavent annotation and expression information using the tissue type and unique IDs present in `species/01_inputs/species_metadata.txt`.
+
+**Final predictions should be considered as such, and relationships between predicted features and other genomic features should be investigated accordingly. These predictions should primarily be used to design low-throughout validation experiemnts before drawing any biological conclusions.**
 ---
