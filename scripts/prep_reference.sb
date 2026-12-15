@@ -1,24 +1,24 @@
 #!/bin/bash --login
-#SBATCH --job-name=AmaPa_inputs
+#SBATCH --job-name=species_inputs
 #SBATCH --cpus-per-task=2
 #SBATCH --mem=32G
 #SBATCH --time=04:00:00
-#SBATCH --output=/mnt/scratch/lemasjoh/Weed_lncRNAs/AmaPa/logs/%x_%j.out
+#SBATCH --output=/path/to/project/dir/species/logs/%x_%j.out
 
 set -euo pipefail
 export LC_ALL=C
 SCRIPT_VERSION="2026-11-28-r3"
 
 # ---------------- user settings ----------------
-BASE=/mnt/scratch/lemasjoh/Weed_lncRNAs
-SPEC=AmaPa
-CHR_REGEX='^Chr[0-1][1-9]A$'   # real chromosomes; everything else (Chr00, etc.) = scaffold
-EXPECT_CHR=18                 # warn if the number of chromosomes found differs
-INCLUDE_ANTISENSE=yes         # yes/no: antisense_RNA transcripts count as lncRNAs
-KEEP_SCAFFOLDS=yes            # yes/no: keep Chr00 / other non-chromosome sequences in assembly and GTF
+BASE=/path/to/project/dir/species
+SPEC=species
+CHR_REGEX='^Chr[0-1][1-9][A-Z]$'  # Identify each chromosome by its FASTA header (e.g., "Chr01A"). The regex is case-sensitive.
+EXPECT_CHR=18                     # warn if the number of chromosomes found differs
+INCLUDE_ANTISENSE=yes             # yes/no: antisense_RNA transcripts annotated by BRAKER4 count as lncRNAs
+KEEP_SCAFFOLDS=yes                # yes/no: keep Chr00 / other non-chromosome sequences in assembly and GTF
 RAW_DIR=$BASE/$SPEC/01_inputs
-GFF_NAME=AmaPa.v3.gff3
-FASTA_NAME=Amaranthus_palmeri.reference.genome.fasta
+GFF_NAME=species.annotation.gff3            # name of the raw GFF3 file (from IWGC 2.0 pipeline)
+FASTA_NAME=species.reference.genome.fasta
 # -----------------------------------------------
 
 # ---------------- Tool Containers --------------
@@ -39,12 +39,12 @@ echo "[$(date)] script version $SCRIPT_VERSION | Species=$SPEC | KEEP_SCAFFOLDS=
 echo "GFF: $GFF_IN"; echo "FASTA: $FASTA_IN"
 
 # deliverables
-NUC_FA=$OUT/${SPEC}.chromosomes.fa
-MRNA_GTF=$OUT/${SPEC}_mRNA.gtf
+NUC_FA=$OUT/${SPEC}.chromosomes.fa    # nuclear assembly (chromosomes + optional scaffolds) used as input for pipeline
+MRNA_GTF=$OUT/${SPEC}_mRNA.gtf        # mRNA-only GTF for StringTie
 ALL_GTF=$OUT/${SPEC}_all.gtf          # everything AGAT keeps: mRNA + lncRNA + other ncRNA
-KARYO=$OUT/${SPEC}.karyotype.txt
-LNC_GFF=$OUT/${SPEC}.lncRNA.gff3
-LNC_FA=$OUT/${SPEC}.lncRNA.fa
+KARYO=$OUT/${SPEC}.karyotype.txt      # chromosome sizes for karyotype plots (Chr00 excluded)
+LNC_GFF=$OUT/${SPEC}.lncRNA.gff3      # lncRNAs annotated by BRAKER4 (FEELnc codpot)
+LNC_FA=$OUT/${SPEC}.lncRNA.fa         # BRAKER4 lncRNA sequences extracted from the nuclear assembly
 
 # awk helper: attr(attribute_column, key) -> value ("" if absent)
 ATTR_FN='function attr(s,k,  t,i,j){ t=";" s; i=index(t,";" k "="); if(!i) return ""; t=substr(t,i+length(k)+2); j=index(t,";"); return j ? substr(t,1,j-1) : t }'
