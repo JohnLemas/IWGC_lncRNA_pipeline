@@ -1,0 +1,191 @@
+#!/bin/bash --login
+#SBATCH --job-name=AmaPa_inputs
+#SBATCH --cpus-per-task=2
+#SBATCH --mem=32G
+#SBATCH --time=04:00:00
+#SBATCH --output=/mnt/scratch/lemasjoh/Weed_lncRNAs/AmaPa/logs/%x_%j.out
+
+set -euo pipefail
+export LC_ALL=C
+SCRIPT_VERSION="2026-11-28-r3"
+
+# ---------------- user settings ----------------
+BASE=/mnt/scratch/lemasjoh/Weed_lncRNAs
+SPEC=AmaPa
+CHR_REGEX='^Chr[0-1][1-9]A$'   # real chromosomes; everything else (Chr00, etc.) = scaffold
+EXPECT_CHR=18                 # warn if the number of chromosomes found differs
+INCLUDE_ANTISENSE=yes         # yes/no: antisense_RNA transcripts count as lncRNAs
+KEEP_SCAFFOLDS=yes            # yes/no: keep Chr00 / other non-chromosome sequences in assembly and GTF
+RAW_DIR=$BASE/$SPEC/01_inputs
+GFF_NAME=AmaPa.v3.gff3
+FASTA_NAME=Amaranthus_palmeri.reference.genome.fasta
+# -----------------------------------------------
+
+# ---------------- Tool Containers --------------
+IMG_DIR="${BASE}/images"
+AGAT_IMG="${IMG_DIR}/agat_1.5.0.sif"
+SEQKIT_IMG="${IMG_DIR}/seqkit_2.3.0.sif"
+# -----------------------------------------------
+
+OUT=$BASE/$SPEC/01_inputs          # deliverables
+TMP=$OUT/AGAT                      # intermediates / extras
+mkdir -p "$TMP"
+cd "$TMP"                          # AGAT writes its logs into the cwd
+
+GFF_IN=$RAW_DIR/$GFF_NAME
+FASTA_IN=$RAW_DIR/$FASTA_NAME
+[ -f "$GFF_IN" ] && [ -f "$FASTA_IN" ] || { echo "ERROR: GFF / FASTA not found under $RAW_DIR" >&2; exit 1; }
+echo "[$(date)] script version $SCRIPT_VERSION | Species=$SPEC | KEEP_SCAFFOLDS=$KEEP_SCAFFOLDS"
+echo "GFF: $GFF_IN"; echo "FASTA: $FASTA_IN"
+
+# deliverables
+NUC_FA=$OUT/${SPEC}.chromosomes.fa
+MRNA_GTF=$OUT/${SPEC}_mRNA.gtf
+ALL_GTF=$OUT/${SPEC}_all.gtf          # everything AGAT keeps: mRNA + lncRNA + other ncRNA
+KARYO=$OUT/${SPEC}.karyotype.txt
+LNC_GFF=$OUT/${SPEC}.lncRNA.gff3
+LNC_FA=$OUT/${SPEC}.lncRNA.fa
+
+# awk helper: attr(attribute_column, key) -> value ("" if absent)
+ATTR_FN='function attr(s,k,  t,i,j){ t=";" s; i=index(t,";" k "="); if(!i) return ""; t=substr(t,i+length(k)+2); j=index(t,";"); return j ? substr(t,1,j-1) : t }'
+
+# ---------- 1. Classify sequences (chromosome / scaffold / organelle) ----------
+grep '^>' "$FASTA_IN" | sed 's/^>//' | awk '{id=$1; $1=""; sub(/^[ \t]+/,""); print id "\t" $0}' > "$TMP/$SPEC.fasta_headers.tsv"
+
+MAP=$TMP/$SPEC.seqid_map.tsv       # old_id <tab> new_id (identical here) <tab> chromosome|scaffold|organelle
+awk -F'\t' -v re="$CHR_REGEX" '
+  { id=$1; desc=tolower($2);
+    org = (desc ~ /mitochondri|chloroplast|plastid|apicoplast|kinetoplast|plasmid/);
+    cls = org ? "organelle" : ((id ~ re) ? "chromosome" : "scaffold");
+    print id "\t" id "\t" cls }' "$TMP/$SPEC.fasta_headers.tsv" > "$MAP"
+echo "--- sequence classes ---"; cut -f3 "$MAP" | sort | uniq -c
+echo "--- chromosomes ---"; awk -F'\t' '$3=="chromosome" {print $1}' "$MAP" | tr '\n' ' '; echo
+echo "--- scaffolds/organelles ---"; awk -F'\t' '$3!="chromosome"' "$MAP" | head -n 20
+
+N_CHR=$(awk -F'\t' '$3=="chromosome"' "$MAP" | wc -l)
+[ "$N_CHR" -gt 0 ] || { echo "ERROR: no sequences match CHR_REGEX=$CHR_REGEX" >&2; exit 1; }
+[ "$N_CHR" -eq "$EXPECT_CHR" ] || echo "WARNING: found $N_CHR chromosomes, expected $EXPECT_CHR" >&2
+
+# GFF seqids that are not in the FASTA would be silently dropped below
+GFF_MISSING=$(grep -v '^#' "$GFF_IN" | cut -f1 | sort -u | comm -23 - <(cut -f1 "$MAP" | sort -u) | wc -l || true)
+[ "$GFF_MISSING" -eq 0 ] || echo "WARNING: $GFF_MISSING GFF seqid(s) not found in FASTA" >&2
+
+# ---------- 2. Deliverable: assembly ----------
+awk -v ks="$KEEP_SCAFFOLDS" 'NR==FNR{ if($3=="chromosome" || (ks=="yes" && $3=="scaffold")) m[$1]=$2; next }
+     /^>/ { id=substr($1,2); keep=(id in m); if(keep) print ">" m[id]; next }
+     keep { print }' "$MAP" "$FASTA_IN" > "$NUC_FA"
+
+SIZES=$TMP/$SPEC.chrom.sizes
+singularity exec -B ${BASE} "$SEQKIT_IMG" seqkit fx2tab -n -l -i "$NUC_FA" > "$SIZES"
+
+# ---------- 3. Deliverable: karyotype (real chromosomes only, Chr00 excluded) ----------
+{ printf 'Chr\tStart\tEnd\n'
+  awk -F'\t' -v OFS='\t' 'NR==FNR{ if($3=="chromosome") k[$2]; next } ($1 in k){print $1, 0, $2}' "$MAP" "$SIZES"
+} > "$KARYO"
+echo "--- assembly ---"
+awk -F'\t' '{t+=$2} END{printf "sequences: %d\ntotal bp: %d\n", NR, t}' "$SIZES"
+echo "karyotype rows: $(($(wc -l < "$KARYO") - 1))"
+
+# ---------- 4. Filter GFF to the same sequences as the assembly, clean with AGAT ----------
+GFF_NUC=$TMP/$SPEC.chromosomes.renamed.gff3
+awk -F'\t' -v OFS='\t' -v ks="$KEEP_SCAFFOLDS" 'NR==FNR{ if($3=="chromosome" || (ks=="yes" && $3=="scaffold")) m[$1]=$2; next }
+     /^##gff-version/{print;next} /^#/{next}
+     ($1 in m){ $1=m[$1]; print }' "$MAP" "$GFF_IN" > "$GFF_NUC"
+N_FEAT=$(grep -vc '^#' "$GFF_NUC" || true)
+echo "features kept for AGAT: $N_FEAT"
+[ "$N_FEAT" -gt 0 ] || { echo "ERROR: no features left in $GFF_NUC after seqid filtering" >&2; exit 1; }
+
+CLEAN=$TMP/$SPEC.clean.gff3
+singularity exec -B ${BASE} "$AGAT_IMG" agat_convert_sp_gxf2gxf.pl -g "$GFF_NUC" -o "$CLEAN"
+echo "--- feature types (clean GFF) ---"; grep -v '^#' "$CLEAN" | cut -f3 | sort | uniq -c
+echo "--- sources (rows from 'AGAT' = features AGAT had to invent) ---"; grep -v '^#' "$CLEAN" | cut -f2 | sort | uniq -c
+
+# ';' inside quoted GTF values breaks StringTie (AGAT decodes %3B to ';'); replace with '_'
+fix_semicolons () {   # in.gtf out.gtf
+    perl -pe 's/"([^"]*)"/my $x=$1; $x =~ s{;}{_}g; "\"$x\""/ge' "$1" > "$2"
+    echo "$(basename "$2"): $(diff "$1" "$2" | grep -c '^>' || true) lines had ';' inside quoted values (replaced with '_')"
+    if ! perl -ne 'while (/"([^"]*)"/g) { exit 1 if $1 =~ /;/ }' "$2"; then
+        echo "ERROR: ';' still present inside quoted attribute values in $2" >&2; exit 1
+    fi
+}
+
+# ---------- 5a. Deliverable: mRNA-only GTF ----------
+# gene line + mRNA + exon/CDS/UTR/start/stop codons. Introns are dropped (not needed downstream).
+MRNA_GFF=$TMP/$SPEC.mRNA.gff3
+awk -F'\t' "$ATTR_FN"'
+  NR==FNR { if (!/^#/ && $3=="mRNA") { id=attr($9,"ID"); if (id!="") { tx[id]=1; g[attr($9,"Parent")]=1 } } next }
+  /^#/ { print; next }
+  $3=="gene" { if (attr($9,"ID") in g) print; next }
+  $3=="mRNA" { print; next }
+  $3=="intron" { next }
+  { p=attr($9,"Parent"); if (p!="" && (p in tx)) print }' "$CLEAN" "$CLEAN" > "$MRNA_GFF"
+[ "$(grep -vc '^#' "$MRNA_GFF" || true)" -gt 0 ] || { echo "ERROR: no mRNA gene models found in $CLEAN" >&2; exit 1; }
+singularity exec -B ${BASE} "$AGAT_IMG" agat_convert_sp_gff2gtf.pl --gff "$MRNA_GFF" -o "$TMP/$SPEC.mRNA.agat_raw.gtf"
+fix_semicolons "$TMP/$SPEC.mRNA.agat_raw.gtf" "$MRNA_GTF"
+
+# ---------- 5b. Deliverable: full cleaned GTF (mRNA + lncRNA + other ncRNA) ----------
+singularity exec -B ${BASE} "$AGAT_IMG" agat_convert_sp_gff2gtf.pl --gff "$CLEAN" -o "$TMP/$SPEC.all.agat_raw.gtf"
+fix_semicolons "$TMP/$SPEC.all.agat_raw.gtf" "$ALL_GTF"
+
+# ---------- 6. Deliverables: lncRNA GFF3 + sequences (unfiltered) ----------
+LNC_TX=$TMP/$SPEC.lnc_transcript_ids.txt; LNC_G=$TMP/$SPEC.lnc_gene_ids.txt
+: > "$LNC_TX"; : > "$LNC_G"
+# transcript-level selection: lnc_RNA, antisense_RNA (optional), and generic 'transcript' under lncRNA-flagged genes.
+# BRAKER4 flags lncRNAs by feature type, so gene_biotype is only a fallback for 'transcript' features.
+awk -F'\t' -v anti="$INCLUDE_ANTISENSE" -v txf="$LNC_TX" -v gf="$LNC_G" "$ATTR_FN"'
+  !/^#/ { id=attr($9,"ID"); par=attr($9,"Parent"); if (id=="") next;
+          if ($3=="gene") { if (attr($9,"gene_biotype")=="lncRNA") lncgene[id]=1 }
+          else if ($3=="lnc_RNA" || ($3=="antisense_RNA" && anti=="yes")) tx[id]=par
+          else if ($3=="transcript") cand[id]=par }
+  END { for (i in cand) if (cand[i] in lncgene) tx[i]=cand[i];
+        for (i in tx) { print i > txf; print tx[i] > gf } }' "$CLEAN"
+sort -u "$LNC_G" -o "$LNC_G"
+[ -s "$LNC_TX" ] || { echo "ERROR: no lncRNA transcripts found; check feature types above" >&2; exit 1; }
+
+# keep those transcripts + their exons + their gene line (drops any mRNA/CDS/UTR siblings automatically)
+awk -F'\t' -v txf="$LNC_TX" -v gf="$LNC_G" "$ATTR_FN"'
+  FILENAME==txf { tx[$1]=1; next }
+  FILENAME==gf  { g[$1]=1; next }
+  /^#/ { print; next }
+  $3=="gene" { if (attr($9,"ID") in g) print; next }
+  { id=attr($9,"ID"); par=attr($9,"Parent"); if ((id in tx) || (par in tx)) print }' \
+  "$LNC_TX" "$LNC_G" "$CLEAN" > "$LNC_GFF"
+
+echo "lnc_RNA in raw GFF: $(awk -F'\t' '!/^#/ && $3=="lnc_RNA"' "$GFF_IN" | wc -l) | in assembly: $(awk -F'\t' '!/^#/ && $3=="lnc_RNA"' "$CLEAN" | wc -l)"
+echo "antisense_RNA in raw GFF: $(awk -F'\t' '!/^#/ && $3=="antisense_RNA"' "$GFF_IN" | wc -l) | in assembly: $(awk -F'\t' '!/^#/ && $3=="antisense_RNA"' "$CLEAN" | wc -l) | included: $INCLUDE_ANTISENSE"
+echo "--- feature types (lncRNA GFF) ---"; grep -v '^#' "$LNC_GFF" | cut -f3 | sort | uniq -c
+
+# genes that carry both an mRNA and a lncRNA transcript (would be in both the mRNA and lncRNA GFFs)
+MRNA_G=$TMP/$SPEC.mRNA_gene_ids.txt
+awk -F'\t' "$ATTR_FN"' !/^#/ && $3=="mRNA" { print attr($9,"Parent") }' "$CLEAN" | sort -u > "$MRNA_G"
+echo "genes with both mRNA and lncRNA transcripts: $(comm -12 "$MRNA_G" "$LNC_G" | wc -l)"
+
+# spliced sequences. Symlink so AGAT's FASTA index lands in AGAT/, not 01_inputs/
+ln -sf "$NUC_FA" "$TMP/$SPEC.nuclear.fa"
+singularity exec -B ${BASE} "$AGAT_IMG" agat_sp_extract_sequences.pl -g "$LNC_GFF" -f "$TMP/$SPEC.nuclear.fa" -t exon --merge -o "$LNC_FA"
+find "$OUT" -maxdepth 1 -name "${SPEC}.chromosomes.fa.*" -exec mv {} "$TMP"/ \;
+
+# ---------- 7. Sanity checks ----------
+check_ids () {
+    local f=$1 bad
+    bad=$(grep -v '^#' "$f" | cut -f1 | sort -u | comm -23 - <(cut -f1 "$SIZES" | sort -u) | wc -l || true)
+    echo "$(basename "$f"): seqids not in $(basename "$NUC_FA") = $bad"
+    [ "$bad" -eq 0 ] || echo "WARNING: $f has sequence names missing from $NUC_FA" >&2
+}
+check_ids "$MRNA_GTF"; check_ids "$ALL_GTF"; check_ids "$LNC_GFF"
+
+for f in "$MRNA_GTF" "$ALL_GTF"; do
+    echo "--- $(basename "$f") feature types ---"; grep -v '^#' "$f" | cut -f3 | sort | uniq -c
+    echo "exon lines missing gene_id/transcript_id: $(grep -v '^#' "$f" | awk -F'\t' '$3=="exon" && ($9!~/gene_id/ || $9!~/transcript_id/)' | wc -l)"
+done
+if grep -v '^#' "$LNC_GFF" | cut -f3 | grep -qwE 'mRNA|CDS'; then echo "WARNING: mRNA/CDS present in $LNC_GFF" >&2; fi
+
+N_TX=$(grep -c . "$LNC_TX" || true); N_FA=$(grep -c '>' "$LNC_FA" 2>/dev/null || true)
+N_TX=${N_TX:-0}; N_FA=${N_FA:-0}
+echo "lncRNA transcripts selected: $N_TX | sequences extracted: $N_FA"
+[ "$N_TX" -eq "$N_FA" ] || echo "WARNING: transcript/sequence counts differ" >&2
+singularity exec -B ${BASE} "$SEQKIT_IMG" seqkit stats "$NUC_FA" "$LNC_FA"
+
+echo "--- deliverables in $OUT ---"
+ls -lh "$MRNA_GTF" "$ALL_GTF" "$NUC_FA" "$KARYO" "$LNC_GFF" "$LNC_FA"
+echo "[$(date)] done (script version $SCRIPT_VERSION)"
