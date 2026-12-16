@@ -97,7 +97,7 @@ INTRON_LIMITS="${INPUT_ROOT}/${SPEC}_intron_limits.txt"          # 00 also write
 FASTP_DIR="${OUTPUT_ROOT}/01_fastp"
 
 # 02 barrnap + cd-hit-est -> custom rRNA db + shared SortMeRNA index (read by 03)
-SMR_DEFAULT_DB="${DB_DIR}/smr_v4.3_default_db.fasta"   # must be the SAME default db 03 uses
+SMR_DEFAULT_DB="${DB_DIR}/sortmerna_db/smr_v6.0.2_default_db.fasta"   # must be the SAME default db 03 uses
 BARRNAP_DIR="${DB_DIR}/${SPEC}_barrnap"
 SMR_CUSTOM_DB="${BARRNAP_DIR}/custom_db.fasta"
 SMR_IDX_DIR="${BARRNAP_DIR}/idx"
