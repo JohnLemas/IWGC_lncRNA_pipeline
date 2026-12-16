@@ -31,7 +31,7 @@
   - Assemble sample-specific gtf files from input BAM files
   - Quantify expression per sample
   - Merge assemblies into a master reference-guided *de novo* transcriptome
-  - Track sample tissue type (or treatment if applicable) for downstream annotation
+  - Track sample tissue type for downstream annotation
 3. Model prediction
   - Filter raw candidate set from StringTie using FEELnc filter
   - Run filtered candidate set through CPAT, lncBooost, and DIAMOND
@@ -51,7 +51,7 @@
 - scripts
   - `config.sh` source script that defines the project root directory as well as input and output files
   - one submit shell script for each of the four pipeline phases
-  - 'submit_lib.sh' support shell commands for the individual submit scripts
+  - `submit_lib.sh` support shell commands for the individual submit scripts
   - the main sbatch script templates called by the submit shell scripts
 - model
   - `.rds` and `RData` model files for `lncFinder` and `CPAT`
@@ -78,7 +78,7 @@
   - Build custom containers using def files
   - pull public images using `def_files/README.sh`
 - Create the working directory for the species
-  - `mkdir species && cd species 
+  - `mkdir species && cd species` 
   - `mkdir 01_inputs 02_scripts 03_outputs logs`
   - Copy `*sh` and `*sb` scripts into `species/02_scripts` and fill in `config.sh`
 ---
@@ -102,6 +102,8 @@ lncRNAs are highly context specific, so the more metadata that is obtainable the
   - Expanded tissue type, used to track original tissue specificity for each prediction
   - 'Leaf', 'Flower', 'Seedling', etcetera
 - Column 4:
+  - Expanded treatment information or sample biological context (if applicable)
+- Column 5:
   - Input library strandedness
   - R-stranded, F-stranded, or unstranded
   - Used to evaluate support for any monoexonic prediction
@@ -112,6 +114,15 @@ This step ensures that the reference genome and annotation are consistent and th
 
 1. Gather the weed genome of interest from the IWGC 2.0 project
 2. Edit and run `prep_reference.sb` to reflect your species
+  - This script was originally designed to polish genomes downloaded through NCBI datasets-cli
+  - It has been adapted to most genome assemblies
+  - It is intended to ensure that
+    - The genome and annotation files agree on chromosome designation
+    - Extra non-nuclear or draft scaffolds are optionally removed
+    - AGAT double checks parent-child feature relationships and fills in gaps
+    - AGAT correctly pulls the mRNA and any existing lncRNA annotations from the annotation file
+  - Mainly, it outputs the genome and mRNA files read in by the pipeline \
+*Everything else is handled by the four submit shell scripts*
 
 
 ### Create the UniProt database for DIAMOND:
@@ -133,9 +144,9 @@ singularity exec -B ${BIND_DIR} ${DIAMOND_SIF} diamond makedb --in uniprot_sprot
 ### Create the SortMeRNA database
 ```bash
 # Grab the default SMR database
-cd databases/sortmerna_db
-wget https://github.com/sortmerna/sortmerna/releases/download/v4.3.7/smr_v4.3_default_db.fasta.gz
-gunzip smr_v4.3_default_db.fasta.gz
+mkdir databases/sortmerna_db && cd databases/sortmerna_db
+wget https://github.com/biocore/sortmerna/releases/download/v6.0.2/smr_v6.0.2_default_db.fasta.gz
+gunzip smr_v6.0.2_default_db.fasta.gz
 ```
 ## Running the pipeline
 **Detailed notes on each step can be found in `scripts/README.md`**
@@ -227,7 +238,7 @@ bash submit_2_stringtie.sh
   - `track_preds.sb`
 
 
-Once the merge step is complete, the output `gtf` file contains all of the aligned sequence locations and any information about an overlapping mRNA in that region. `stringtie_merge.sb` combines all of the individual assembled transcriptomes into one master transcriptome, renames all of the StringTie IDs in order, and uses SeqKit to pull the full unfiltered reference candidate files out of the master set. `species_candidates.gtf` and `species_candidates.fasta` contain location and sequence information for all of the novel isoforms that did not overlap a feature in the mRNA annotation file.
+Once the merge step is complete, the output `gtf` file contains all of the aligned sequence locations and any information about an overlapping mRNA in that region. `stringtie_merge.sb` combines all of the individual assembled transcriptomes into one master transcriptome, renames all of the StringTie IDs in order, and uses SeqKit to pull the full unfiltered reference candidate sequences out of the master set. `species_candidates.gtf` and `species_candidates.fasta` contain location and sequence information for all of the novel isoforms that did not overlap a feature in the mRNA annotation file.
 
 ### Phase 3: Filter and Model Predictions
 **The two final phases can be run in two separate modes, default and all** \
