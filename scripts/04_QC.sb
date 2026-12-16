@@ -47,7 +47,25 @@ done
 echo ">>> [${STAGE}] ${#ALL[@]} files total, ${#TODO[@]} still need FastQC"
 
 if (( ${#TODO[@]} > 0 )); then
-  singularity exec -B "$BIND_DIR" "$FASTQC_IMG" fastqc -t "${THREADS}" -o "${OUT}" "${TODO[@]}" \
+  # FastQC's JVM heap is set per thread by --memory (MB) and is NOT tied to the
+  # Slurm allocation, so derive it from what Slurm actually gave this job.
+  # Never run more threads than files: idle threads would only shrink each one's share.
+  FQ_THREADS=$(( THREADS < ${#TODO[@]} ? THREADS : ${#TODO[@]} ))
+
+  # Total job memory in MB: --mem sets SLURM_MEM_PER_NODE, --mem-per-cpu sets SLURM_MEM_PER_CPU.
+  if   [[ -n "${SLURM_MEM_PER_NODE:-}" ]]; then JOB_MEM_MB="${SLURM_MEM_PER_NODE}"
+  elif [[ -n "${SLURM_MEM_PER_CPU:-}"  ]]; then JOB_MEM_MB=$(( SLURM_MEM_PER_CPU * THREADS ))
+  else JOB_MEM_MB=8192; echo ">>> [${STAGE}] WARNING: no Slurm memory info, assuming ${JOB_MEM_MB} MB" >&2
+  fi
+
+  # Give ~75% of the job's memory to FastQC heaps, split across threads.
+  # Floor 512 MB (FastQC default); cap 10000 MB (FastQC's maximum for --memory).
+  FQ_MEM=$(( JOB_MEM_MB * 3 / 4 / FQ_THREADS ))
+  (( FQ_MEM < 512 ))   && FQ_MEM=512
+  (( FQ_MEM > 10000 )) && FQ_MEM=10000
+  echo ">>> [${STAGE}] FastQC: ${FQ_THREADS} threads x ${FQ_MEM} MB heap (job memory ${JOB_MEM_MB} MB)"
+
+  singularity exec -B "$BIND_DIR" "$FASTQC_IMG" fastqc --memory "${FQ_MEM}" -t "${FQ_THREADS}" -o "${OUT}" "${TODO[@]}" \
     || { echo ">>> [${STAGE}] FastQC failed; skipping MultiQC" >&2; exit 1; }
 fi
 
