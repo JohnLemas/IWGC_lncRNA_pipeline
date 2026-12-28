@@ -1,0 +1,41 @@
+name: Publish containers
+
+on:
+  workflow_dispatch:   # run by hand from the Actions tab
+
+env:
+  DEF_DIR: def_files   # folder in the repo that holds your .def files
+  VERSION: "1.0"       # keep in step with pull_images.sh
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest   # x86_64, same architecture as HPCC
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: eWaterCycle/setup-apptainer@v2
+
+      - name: Log in to Docker Hub
+        env:
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          echo "$DH_TOKEN" | apptainer registry login --username "$DH_USER" --password-stdin docker://docker.io
+
+      - name: Build and push each def file
+        env:
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          shopt -s nullglob
+          defs=("$DEF_DIR"/*.def)
+          if [ ${#defs[@]} -eq 0 ]; then
+            echo "No .def files found in $DEF_DIR"
+            exit 1
+          fi
+          for def in "${defs[@]}"; do
+            # Docker Hub repository names must be lowercase
+            name=$(basename "$def" .def | tr '[:upper:]' '[:lower:]')
+            sudo apptainer build "$name.sif" "$def"
+            apptainer push "$name.sif" "oras://docker.io/$DH_USER/$name:$VERSION"
+            sudo rm "$name.sif"   # free disk space for the next build
+          done
